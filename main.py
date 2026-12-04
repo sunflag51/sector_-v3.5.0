@@ -1,4 +1,4 @@
-"""Stage 2 Research v4.0.0. New implementation; research, not trade instructions."""
+"""Stage 2 Research v4.0.1. New implementation; research, not trade instructions."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='4.0.0'
+VERSION='4.0.1'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -309,13 +309,70 @@ def download_holdings(etf):
         except Exception as e: err.append(str(e))
     raise ValueError('公式一覧取得失敗: '+' / '.join(err))
 
+JPX_PAGE='https://www.jpx.co.jp/markets/statistics-equities/misc/01.html'
+JPX_BASE='https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j'
+JPX_REQUIRED={'コード','銘柄名','市場・商品区分','17業種区分'}
+
+def jpx_links(html):
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin,urlparse
+    class Links(HTMLParser):
+        def __init__(self): super().__init__(); self.urls=[]
+        def handle_starttag(self,tag,attrs):
+            if tag!='a': return
+            href=dict(attrs).get('href') or ''; url=urljoin(JPX_PAGE,href); q=urlparse(url)
+            if q.scheme=='https' and q.hostname=='www.jpx.co.jp' and re.search(r'/data_j[^/]*\.xlsx?$',q.path,re.I): self.urls.append(url)
+    h=Links(); h.feed(html); return list(dict.fromkeys(h.urls))
+
+def read_jpx_table(payload):
+    if payload.startswith(b'PK\x03\x04') or payload.startswith(b'\xd0\xcf\x11\xe0'):
+        engine='openpyxl' if payload.startswith(b'PK') else 'xlrd'
+        book=pd.ExcelFile(io.BytesIO(payload),engine=engine)
+        for sheet in book.sheet_names:
+            raw=pd.read_excel(book,sheet_name=sheet,header=None,dtype=str)
+            for i,row in raw.head(20).iterrows():
+                cols=[str(v).strip().lstrip('\ufeff') for v in row]
+                if JPX_REQUIRED.issubset(cols):
+                    x=raw.iloc[i+1:].copy(); x.columns=cols; return x
+        raise ValueError('JPX Excelに必要な4列（コード・銘柄名・市場・商品区分・17業種区分）がありません')
+    for enc in ('utf-8-sig','cp932'):
+        try:
+            x=pd.read_csv(io.BytesIO(payload),dtype=str,encoding=enc); x.columns=x.columns.str.strip(); return x
+        except (UnicodeError,pd.errors.ParserError,pd.errors.EmptyDataError): continue
+    raise ValueError('ExcelまたはCSVとして読み取れません')
+
+def jpx_select(x,etf):
+    if not JPX_REQUIRED.issubset(x.columns): raise ValueError('JPX一覧の必須列不足: '+','.join(sorted(JPX_REQUIRED-set(x.columns))))
+    x=x[x['市場・商品区分'].str.contains('内国株式',na=False)&x['17業種区分'].map(norm).eq(norm(JP[etf]))].copy()
+    code=x['コード'].astype(str).str.strip().str.upper().str.replace(r'\.0$','',regex=True)
+    x=x[code.str.fullmatch(r'[0-9][0-9A-Z]{3}')].copy(); code=code.reindex(x.index)
+    x['優先']=x.get('規模区分',pd.Series('',index=x.index)).map(lambda s:0 if 'Core30' in str(s) else 1 if 'Large70' in str(s) else 2 if 'Mid400' in str(s) else 3)
+    out=pd.DataFrame({'銘柄':code+'.T','名称':x['銘柄名'],'保有比率%':np.nan,'優先':x.優先}).sort_values(['優先','銘柄']).drop_duplicates('銘柄')
+    if out.empty: raise ValueError('選択業種の内国株式が見つかりません: '+JP[etf])
+    return out
+
 def jp_members(etf):
     import requests
-    u='https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls'
-    r=requests.get(u,headers={'User-Agent':'Mozilla/5.0'},timeout=15); r.raise_for_status(); x=pd.read_excel(io.BytesIO(r.content),dtype=str)
-    x=x[x['市場・商品区分'].str.contains('内国株式',na=False)&x['17業種区分'].map(norm).eq(norm(JP[etf]))].copy()
-    x['優先']=x.get('規模区分',pd.Series('',index=x.index)).map(lambda s:0 if 'Core30' in str(s) else 1 if 'Large70' in str(s) else 2 if 'Mid400' in str(s) else 3)
-    return pd.DataFrame({'銘柄':x['コード'].str.strip()+'.T','名称':x['銘柄名'],'保有比率%':np.nan,'優先':x.優先}).sort_values(['優先','銘柄']).drop_duplicates('銘柄'),u
+    headers={'User-Agent':'Mozilla/5.0','Referer':JPX_PAGE}; errors=[]; urls=[]
+    try:
+        r=requests.get(JPX_PAGE,headers=headers,timeout=10); r.raise_for_status(); urls=jpx_links(r.text)
+    except Exception as e: errors.append('公式掲載ページ: '+str(e))
+    urls=list(dict.fromkeys(urls+[JPX_BASE+'.xlsx',JPX_BASE+'.xls']))
+    for u in urls:
+        try:
+            r=requests.get(u,headers=headers,timeout=15); r.raise_for_status()
+            return jpx_select(read_jpx_table(r.content),etf),u
+        except Exception as e: errors.append(u+': '+str(e))
+    raise ValueError('JPX一覧取得失敗。公式ページからExcelを保存し、左欄に添付してください。 '+ ' / '.join(errors))
+
+def jp_uploaded(payload,etf):
+    x=read_jpx_table(payload)
+    if JPX_REQUIRED.issubset(x.columns): return jpx_select(x,etf),'利用者添付JPX形式一覧・外部照合なし（ETF実保有ではない）'
+    if not {'Ticker','銘柄'}.intersection(x.columns): raise ValueError('JPX公式Excel、またはTicker列のある候補CSVを添付してください')
+    x=x.rename(columns={'Ticker':'銘柄','Name':'名称'}); x['保有比率%']=np.nan
+    if 'SectorETF' in x: x=x[x.SectorETF.astype(str).str.strip().str.upper()==etf.upper()]
+    if '名称' not in x: x['名称']=''
+    return x,'利用者指定・所属未確認'
 
 def get_schedule(market,years):
     import pandas_market_calendars as mcal
@@ -386,11 +443,7 @@ def scan(market,etf,limit,years,force,upload=None):
     excluded=pd.DataFrame(); source=''; day=None
     if upload is not None:
         if market=='米国株': members,day,excluded=parse_holdings(upload); source='利用者添付保有一覧・所属未外部照合'
-        else:
-            members=pd.read_csv(io.BytesIO(upload),dtype=str); members=members.rename(columns={'Ticker':'銘柄','Name':'名称'}); members['保有比率%']=np.nan
-            if 'SectorETF' in members: members=members[members.SectorETF==etf]
-            if '名称' not in members: members['名称']=''; source='利用者指定・所属未確認'
-            source='利用者指定・所属未確認'
+        else: members,source=jp_uploaded(upload,etf)
     elif market=='米国株': members,day,excluded,source=download_holdings(etf)
     else: members,source=jp_members(etf); source='JPX業種分類・代表銘柄（ETF実保有ではない） '+source
     if members.empty: raise ValueError('候補一覧が空です')
@@ -426,19 +479,22 @@ def app():
     import streamlit as st
     import plotly.graph_objects as go
     st.set_page_config(page_title='第2ステージ・押し目研究 v4',layout='wide')
-    st.title('第2ステージ最優先・押し目総合研究'); st.caption('v4.0.0 新規設計｜研究用・自動発注なし｜確定足のみ')
+    st.title('第2ステージ最優先・押し目総合研究'); st.caption('v4.0.1 新規設計｜研究用・自動発注なし｜確定足のみ')
     with st.sidebar:
         market=st.radio('市場',['米国株','日本株']); sectors=US if market=='米国株' else JP
         etf=st.selectbox('探索セクター',list(sectors),index=list(sectors).index('XLI') if market=='米国株' else 0,format_func=lambda t:t+'｜'+sectors[t])
         limit=st.selectbox('探索銘柄数',[10,20,40,100,10000] if market=='米国株' else [10,20,40,100],index=1,format_func=lambda n:'全候補' if n==10000 else f'{n}銘柄')
         years=st.selectbox('取得履歴年数（初回取得に時間）',[3,6,10],index=1)
-        upload=st.file_uploader('公式保有XLSX（米国）／候補CSV（日本、任意）',type=['xlsx'] if market=='米国株' else ['csv'],key='upload_'+market)
+        upload=st.file_uploader('公式保有XLSX（米国）／JPX公式Excel・候補CSV（日本、任意）',type=['xlsx'] if market=='米国株' else ['xlsx','xls','csv'],key='upload_'+market)
+        if market=='日本株': st.markdown(f'[JPX公式・東証上場銘柄一覧]({JPX_PAGE})'); st.caption('通常は添付不要。自動取得に失敗した場合だけ公式Excelを添付。')
         force=st.checkbox('保存済み価格を使わず再取得')
         go_run=st.button('高速探索を実行',type='primary')
     if go_run:
         try:
             with st.spinner('確定足取得・ステージ・押し目の分析中…'): st.session_state['result4']=scan(market,etf,limit,years,force,upload.getvalue() if upload else None)
-        except Exception as e: st.error(str(e)); st.info('通信や一覧形式を確認し、必要なら公式ファイルを添付してください。以前の結果は更新していません。'); return
+        except Exception as e:
+            st.error(str(e)); st.info('通信や一覧形式を確認し、必要なら公式ファイルを添付してください。以前の結果は更新していません。')
+            if market=='日本株': st.markdown(f'[JPX公式一覧の掲載ページ]({JPX_PAGE})')
     if 'result4' not in st.session_state: st.info('左の設定から探索を実行してください。初回は20銘柄を推奨。'); return
     r=st.session_state['result4']; tables=r['tables']; tab=tables['全候補']; asof=r['date']; selected_etf=etf; etf=r['etf']
     st.info(f'保存済み結果：{r["market"]} {etf} ｜確定日 {asof.date()}。設定を変えた場合は探索ボタンを押してください。')
@@ -452,7 +508,7 @@ def app():
     z=tab[tab.分類.isin(groups)].sort_values(sort,ascending=sort in ['押し目状態','チャネル位置','距離20ATR'],na_position='last')
     st.dataframe(z[['銘柄','名称','分類','ステージ','業種状態','押し目状態','Close','保有比率%','業種RS20','業種RS改善','圧力4条件','距離20ATR','週足押し目参考','週接触履歴','週価格反発','波形','W字','当月季節年数','反発確認最終日','反発確認経過日']].round(3),hide_index=True,use_container_width=True)
     st.subheader('③ ETF内の影響・上昇の広がり'); st.dataframe(tables['内部状況'].round(3),hide_index=True); st.caption('現在比率による概算。比率日付不一致なら計算しません。日本株JPX一覧は実保有ではありません。'); st.dataframe(tab[['銘柄','一覧記載比率%','概算20日寄与pt','自己除外RS20参考']].sort_values('一覧記載比率%',ascending=False).round(3),hide_index=True)
-    st.subheader('④ 相談データ保存'); st.dataframe(tables['処理時間'].round(3),hide_index=True); st.download_button('ChatGPT相談用・総合ZIP保存',r['zip'],f'stage400_{etf}_{asof.date()}.zip','application/zip',on_click='ignore'); st.caption('画面の操作・ZIP保存では取得済み結果を再利用します。')
+    st.subheader('④ 相談データ保存'); st.dataframe(tables['処理時間'].round(3),hide_index=True); st.download_button('ChatGPT相談用・総合ZIP保存',r['zip'],f'stage401_{etf}_{asof.date()}.zip','application/zip',on_click='ignore'); st.caption('画面の操作・ZIP保存では取得済み結果を再利用します。')
     with st.expander('取得不足・除外・設定'):
         st.write(r['notes']); st.dataframe(tables['エラー']); st.dataframe(tables['除外']); st.dataframe(tables['取得方式'])
     if not st.checkbox('⑤ 個別の詳細・波形・季節性を開く'): return
@@ -480,6 +536,6 @@ def app():
     begin=st.date_input('検証開始',value=max(x.index[0],asof-pd.DateOffset(years=3)).date(),max_value=asof.date()); fee=st.number_input('片道費用(bp)',0.,100.,10.,5.)
     if st.checkbox('バックテスト実行'):
         tr,ag,sk=backtest(x,r['sector'],begin,cost=fee/10000); details.update({'検証明細':tr,'検証集計':ag,'検証除外':sk}); st.dataframe(ag.round(3),hide_index=True); st.caption('期間・方式ごとに重複保有を除外。前半後半は記述比較で最適化なし。ATR損切りは日足で近似。')
-    st.download_button('詳細・検証つき相談ZIP',zip_bytes(details,r['notes']+f'\n選択 {t} 類似期間 {n} 費用 {fee}bp'),f'stage400_{etf}_{t}_{asof.date()}.zip','application/zip',on_click='ignore')
+    st.download_button('詳細・検証つき相談ZIP',zip_bytes(details,r['notes']+f'\n選択 {t} 類似期間 {n} 費用 {fee}bp'),f'stage401_{etf}_{t}_{asof.date()}.zip','application/zip',on_click='ignore')
 
 if __name__=='__main__': app()
