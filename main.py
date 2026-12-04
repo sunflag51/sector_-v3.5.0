@@ -13,7 +13,7 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-VERSION = '3.6.0'
+VERSION = '3.7.0'
 HISTORY_YEARS = 6
 CLOUD_WEEKS = 78
 PRICE_TOL = .01  # comparison only; never rescale to force agreement
@@ -2026,6 +2026,179 @@ def research_view36(stock_table,stock_details,stock_sector,aligned,market_df,sch
 
 
 
+# v3.7: money-flow proxies, not actual net capital flows.
+FLOW37 = {'CMF20':'CMF20','OBV20_change':'OBV20変化','ADL20_change':'A/D20変化'}
+FLOW_COLORS37 = ['#2563eb','#dc2626','#059669','#9333ea','#b45309','#0891b2','#be185d','#475569','#65a30d','#4338ca','#ea580c','#0f766e','#a21caf','#64748b','#854d0e']
+
+
+def flow_panel37(stock_table,stock_details,sec,market,asof):
+    """Use evaluated daily history; no additional network requests or gap filling."""
+    eligible=stock_table.loc[stock_table['所属'].isin(CONFIRMED_MEMBERS)&stock_table['強さ順位'].notna()]
+    idx=market.index[market.index<=asof]; frames={}; labels={}; excluded=[]
+    for _,row in eligible.iterrows():
+        t=row['銘柄']
+        if t not in stock_details: excluded.append(t); continue
+        x=stock_details[t][1][1].loc[:asof].reindex(idx)
+        f=pd.DataFrame(index=idx)
+        for c in FLOW37:
+            f[c]=x[c].replace([np.inf,-np.inf],np.nan)
+            f[c+'_d5']=f[c].diff(5)
+        f['対業種RS20']=rolling_rs(rs_ratio(x.Close,sec.Close),20)
+        f['対市場RS20']=rolling_rs(rs_ratio(x.Close,market.Close),20)
+        f['終値']=x.Close
+        six=list(FLOW37)+[c+'_d5' for c in FLOW37]
+        # The same six sign tests as v3.6. Missing is not zero or false.
+        f['圧力成立数']=f[six].gt(0).sum(axis=1).where(f[six].notna().all(axis=1))
+        f['3指標改善']=f[[c+'_d5' for c in FLOW37]].gt(0).all(axis=1).where(f[six].notna().all(axis=1))
+        f['3指標悪化']=f[[c+'_d5' for c in FLOW37]].lt(0).all(axis=1).where(f[six].notna().all(axis=1))
+        frames[t]=f; labels[t]=f'{t} {row.get("名称","")}' .strip()
+    if not frames: return frames,labels,excluded,pd.DataFrame()
+    # Same comparison population for all three improvement ranks on each date.
+    changes={c:pd.DataFrame({t:f[c+'_d5'] for t,f in frames.items()}) for c in FLOW37}
+    valid=np.logical_and.reduce([z.notna().to_numpy() for z in changes.values()])
+    valid=pd.DataFrame(valid,index=idx,columns=list(frames)); count=valid.sum(axis=1)
+    ranks={c:z.where(valid).rank(axis=1,ascending=False,method='min') for c,z in changes.items()}
+    mean_rank=sum(ranks.values())/3
+    # Percentile-like score: 100 = best, 0 = worst. One observation is not a comparison.
+    score=(1-mean_rank.sub(1).div(count.sub(1).replace(0,np.nan),axis=0))*100
+    for t,f in frames.items():
+        for c in FLOW37: f[c+'_改善順位']=ranks[c][t]
+        f['改善平均順位']=mean_rank[t]; f['改善総合順位']=mean_rank.rank(axis=1,ascending=True,method='min')[t]
+        f['改善相対スコア']=score[t]; f['順位比較可能数']=count
+    rows=[]
+    for t,f in frames.items():
+        z=f.loc[asof]; row=eligible.loc[eligible['銘柄']==t].iloc[0]
+        rows.append({'銘柄':t,'名称':row.get('名称',''),'強さ順位':row['強さ順位'],'ステージ分類':row.get('ステージ分類','不明'),**z.to_dict()})
+    return frames,labels,excluded,pd.DataFrame(rows)
+
+
+def flow_line37(frames,selected,labels,colors,idx,col,title,axis,zero=True):
+    fig=go.Figure()
+    for t in selected:
+        fig.add_trace(go.Scatter(x=idx,y=frames[t][col].reindex(idx),name=labels[t],mode='lines',line=dict(color=colors[t],width=2),connectgaps=False,hovertemplate='%{y:.3f}<extra>%{fullData.name}</extra>'))
+    if zero: fig.add_hline(y=0,line_dash='dash',line_color='#777')
+    style(fig,title,440,axis); fig.update_layout(legend=dict(orientation='h',y=-.22,font=dict(size=10)),margin=dict(l=15,r=15,t=50,b=155),hovermode='closest')
+    fig.update_xaxes(tickformat='%m/%d',nticks=6)
+    return fig
+
+
+def flow_event37(d,w,f,market,sec,schedule):
+    """Daily signals known at that close, historical completed weeks only."""
+    idx=d.index; flags=pd.DataFrame(index=idx)
+    for c,label in FLOW37.items():
+        flags[label+'プラス転換']=f[c].gt(0)&f[c].shift(1).le(0)
+    flags['3指標悪化開始']=f['3指標悪化'].eq(True)&f['3指標悪化'].shift(1).eq(False)
+    tf=timing_features(d,w,market,sec)
+    stage=historical_stage(d,w,market,sec,schedule)
+    flags['上昇形成立（10条件）']=stage.core.eq(True)&stage.core.shift(1).eq(False)
+    # Historical 18-condition confirmation uses the exact existing normal-week test.
+    # Only calculate it on completed weekly dates, then carry that observation forward.
+    if {'market_open','market_close'}.issubset(schedule.columns):
+        vol_checks=[]
+        for i in range(len(w)):
+            a=week_volume(w.iloc[:i+1],schedule)
+            vol_checks.append(float(a['ratio']>=1.5) if a['normal'] and finite(a['ratio']) else np.nan)
+        vol_ok=weekly_to_daily(pd.Series(vol_checks,index=w.index,dtype=float),idx)
+        pressure=f['圧力成立数'].reindex(idx)
+        full=(stage.breakout.eq(True)&pressure.eq(6)&vol_ok.eq(1)).where(stage.breakout.notna()&pressure.notna()&vol_ok.notna())
+        flags['全18条件成立']=full.eq(True)&full.shift(1).eq(False)
+    else: flags['全18条件成立']=False
+    flags['日足押し目接近']=tf['日足20日線接近']|tf['日足50日線接近']
+    flags['日足反発']=tf['日足反発']; flags['週足反発']=tf['週足反発']
+    flags['週足12週高値突破']=((w.Close>w.High.shift(1).rolling(12).max()).reindex(idx).eq(True))
+    return flags.fillna(False)
+
+
+def flow_study37(frames,stock_details,market,sec,asof,horizon,start,cost_bp):
+    """Non-overlapping per ticker, first worsening day; next open to Hth close."""
+    rows=[]; skips=[]; cost=cost_bp/10000
+    for t,f in frames.items():
+        d=stock_details[t][1][1].reindex(f.index); flag=f['3指標悪化']; core=f['対業種RS20'].gt(0)&f['対市場RS20'].gt(0)
+        valid=flag.notna()&f[['対業種RS20','対市場RS20']].notna().all(axis=1)
+        mask=flag.eq(True)&flag.shift(1).eq(False)&core&valid
+        end_prev=-1
+        for i in np.flatnonzero(mask.to_numpy() & (f.index>=start) & (f.index<=asof)):
+            if i<=end_prev: continue
+            j=i+1; k=i+horizon
+            if k>=len(d) or d.index[k]>asof:
+                skips.append({'銘柄':t,'日付':f.index[i],'理由':'評価期間未経過'}); continue
+            b=d.iloc[j:k+1]; mb=market.reindex(b.index); sb=sec.reindex(b.index)
+            if any(not valid_bars36(z) for z in (b,mb,sb)):
+                skips.append({'銘柄':t,'日付':f.index[i],'理由':'評価期間OHLC不足・異常'}); continue
+            entry=float(b.Open.iloc[0]); exit=float(b.Close.iloc[-1]); gross=(exit/entry-1)*100
+            rows.append({'銘柄':t,'警戒日':f.index[i],'評価開始':b.index[0],'評価終了':b.index[-1], '騰落率(%)':gross,'費用控除後(%)':(exit*(1-cost)/(entry*(1+cost))-1)*100,'市場差(pt)':gross-(mb.Close.iloc[-1]/mb.Open.iloc[0]-1)*100,'業種差(pt)':gross-(sb.Close.iloc[-1]/sb.Open.iloc[0]-1)*100,'最大逆行(%)':min(0,(b.Low.min()/entry-1)*100)})
+            end_prev=k
+    return pd.DataFrame(rows),pd.DataFrame(skips)
+
+
+def flow_view37(stock_table,stock_details,stock_sector,aligned,market_df,schedule,asof,unit,coverage):
+    st.subheader('⑦ セクター内マネーフロー・資金循環可視化')
+    st.caption('CMF・OBV・A/Dは株価と出来高から計算した売買圧力の代理指標。実際の資金流入額・機関投資家の売買・銘柄間の資金移動は確認できません。')
+    if stock_table.empty or stock_sector not in aligned:
+        st.info('③でセクターを選択し個別株探索を有効にしてください。取得済みデータを再利用します。'); return
+    sec=aligned[stock_sector]; frames,labels,excluded,snapshot=flow_panel37(stock_table,stock_details,sec,market_df,asof)
+    if snapshot.empty: st.warning('所属確認済み・RS比較可能な銘柄がありません。'); return
+    st.caption(f'基準日 {asof.date()}｜{stock_sector}｜順位母集団 {len(frames)}銘柄（基準日現在の所属・RS比較可能銘柄）｜{coverage}')
+    if excluded: st.warning('履歴なし：'+'、'.join(excluded))
+    periods=st.selectbox('マネーフロー表示期間',[5,20,60,120,252],index=2,format_func=lambda n:f'{n}営業日',key='flow37period')
+    mode=st.radio('グラフに表示する銘柄の選び方',['強さ上位（対業種20日RS）','マネーフロー改善上位','手動選択'],key='flow37mode')
+    count=st.selectbox('表示銘柄数',[5,10,15],index=1,key='flow37count')
+    strength=snapshot.sort_values(['強さ順位','銘柄'])['銘柄'].tolist()
+    improve=snapshot.dropna(subset=['改善平均順位']).sort_values(['改善平均順位','強さ順位','銘柄'])['銘柄'].tolist()
+    if mode=='手動選択': selected=st.multiselect('比較する銘柄（最大15）',strength,default=strength[:min(count,len(strength))],format_func=lambda t:labels[t],max_selections=15,key=f'flow37manual_{stock_sector}')
+    else: selected=(strength if mode.startswith('強さ') else improve)[:count]
+    st.caption('表示銘柄は基準日で固定。過去の上位銘柄を再現するものではありません。同点で上限を超える場合は強さ順位・銘柄コード順。改善順位は表示銘柄だけでなく比較可能な全候補内で計算。')
+    if not selected: st.warning('表示できる銘柄がありません。'); return
+    idx=market_df.index[market_df.index<=asof][-periods:]; colors={t:FLOW_COLORS37[i%len(FLOW_COLORS37)] for i,t in enumerate(selected)}
+    table=snapshot.set_index('銘柄').loc[selected].reset_index()
+    st.write('**基準日の比較**'); cols=['銘柄','名称','強さ順位','対業種RS20','圧力成立数','改善総合順位','改善平均順位','順位比較可能数','ステージ分類',*FLOW37,*[c+'_d5' for c in FLOW37]]
+    rename={**FLOW37,**{c+'_d5':v+' 5日差' for c,v in FLOW37.items()}}
+    st.dataframe(table[cols].rename(columns=rename).round(3),hide_index=True,use_container_width=True)
+    st.caption('圧力成立数：各指標の現在値と5日差がプラスか計6条件。改善順位：3指標の5日差の同順位方式の平均をさらに順位化。欠損は不明。')
+    for col,label in FLOW37.items():
+        st.plotly_chart(flow_line37(frames,selected,labels,colors,idx,col,label+'｜時系列',label),use_container_width=True,key='flow37line_'+col)
+    st.caption('OBV・A/Dは20日間の累積変化を20日平均出来高で割った既存指標。CMFと別単位で、銘柄の株数・円額ではありません。')
+    st.plotly_chart(flow_line37(frames,selected,labels,colors,idx,'改善相対スコア','マネーフロー改善相対スコア（高いほど上位）','0〜100',False),use_container_width=True,key='flow37score')
+    fig=flow_line37(frames,selected,labels,colors,idx,'改善総合順位','改善総合順位の推移（1位が上）','順位',False); fig.update_yaxes(autorange='reversed'); st.plotly_chart(fig,use_container_width=True,key='flow37rank')
+    avail=pd.DataFrame({t:f['順位比較可能数'] for t,f in frames.items()}).iloc[:,0].reindex(idx)
+    st.caption(f'期間内の比較可能母数：{int(avail.min())}〜{int(avail.max())}銘柄。母数変動で順位が変わる場合があります。')
+    heat=np.array([frames[t]['圧力成立数'].reindex(idx).to_numpy(dtype=float) for t in selected]); fig=go.Figure(go.Heatmap(z=heat,x=idx,y=[labels[t] for t in selected],zmin=0,zmax=6,colorscale=[[0,'#b91c1c'],[.5,'#f5e7a1'],[1,'#15803d']],colorbar=dict(title='成立数',tickvals=list(range(7))),hoverongaps=False))
+    style(fig,'売買圧力6条件｜日々の変化',max(330,28*len(selected)+130)); fig.update_layout(plot_bgcolor='#e5e7eb',margin=dict(l=12,r=20,t=55,b=50)); fig.update_yaxes(autorange='reversed'); st.plotly_chart(fig,use_container_width=True,key='flow37heat'); st.caption('赤＝条件が少ない、緑＝多い、灰色の空欄＝不明。資金流入額ではありません。')
+    st.plotly_chart(flow_line37(frames,selected,labels,colors,idx,'対業種RS20','対セクター20日RS｜資金循環の参考','%'),use_container_width=True,key='flow37rs')
+    st.subheader('個別株｜株価・マネーフロー・押し目の連動')
+    t=st.selectbox('詳細銘柄',selected,format_func=lambda t:labels[t],key=f'flow37detail_{stock_sector}')
+    d=stock_details[t][1][1]; w=weekly_bars(d,schedule,asof); f=frames[t]; flags=flow_event37(d,w,f,market_df,sec,schedule)
+    from plotly.subplots import make_subplots
+    fig=make_subplots(rows=5,cols=1,shared_xaxes=True,vertical_spacing=.035,row_heights=[.36,.16,.16,.16,.16],subplot_titles=['株価・移動平均線','CMF20','OBV20変化','A/D20変化','対業種・対市場RS20'])
+    z=d.reindex(idx); fig.add_trace(go.Candlestick(x=idx,open=z.Open,high=z.High,low=z.Low,close=z.Close,name='株価',increasing_line_color='#dc2626',decreasing_line_color='#16a34a'),row=1,col=1)
+    for col,color in [('MA20','#d97706'),('MA50','#2563eb'),('MA200','#7c3aed')]: fig.add_trace(go.Scatter(x=idx,y=z[col],name=col,line=dict(color=color,width=1.2),connectgaps=False),row=1,col=1)
+    for i,(event,color,symbol) in enumerate([('日足押し目接近','#64748b','circle-open'),('日足反発','#2563eb','triangle-up'),('週足反発','#7c3aed','diamond'),('週足12週高値突破','#059669','star'),('上昇形成立（10条件）','#d97706','square'),('全18条件成立','#0f766e','star-diamond'),('3指標悪化開始','#dc2626','triangle-down')]):
+        dates=idx[flags[event].reindex(idx).eq(True)]; fig.add_trace(go.Scatter(x=dates,y=z.Close.reindex(dates),mode='markers',name=event,marker=dict(color=color,symbol=symbol,size=9)),row=1,col=1)
+    for i,(col,label) in enumerate(FLOW37.items(),2):
+        fig.add_trace(go.Scatter(x=idx,y=f[col].reindex(idx),name=label,line=dict(color='#2563eb'),connectgaps=False),row=i,col=1); fig.add_hline(y=0,line_dash='dash',line_color='#888',row=i,col=1)
+        dates=idx[flags[label+'プラス転換'].reindex(idx).eq(True)]; fig.add_trace(go.Scatter(x=dates,y=f[col].reindex(dates),mode='markers',name=label+'プラス転換',marker=dict(color='#059669',size=8,symbol='triangle-up')),row=i,col=1)
+    for col,color in [('対業種RS20','#2563eb'),('対市場RS20','#d97706')]: fig.add_trace(go.Scatter(x=idx,y=f[col].reindex(idx),name=col,line=dict(color=color),connectgaps=False),row=5,col=1)
+    fig.add_hline(y=0,line_dash='dash',line_color='#888',row=5,col=1); style(fig,labels[t]+'｜連動チャート',1050); fig.update_layout(hovermode='x unified',margin=dict(l=15,r=15,t=65,b=190)); fig.update_xaxes(rangeslider_visible=False,nticks=6,tickformat='%m/%d'); st.plotly_chart(fig,use_container_width=True,key='flow37linked')
+    st.caption('陽線赤・陰線緑。上昇形成立は既存10中核条件の新規成立。全18条件成立は通常週出来高を含む別のマークです。不明から直接成立した場合は新規成立日を特定できないため表示しません。週足イベントは確定週最終日のみ。歴史上の週足は日足由来のみを利用し、最新補助週足とは差が出る場合があります。')
+    ev=flags.reindex(idx).fillna(False).stack(); ev=ev[ev].reset_index(); ev.columns=['日付','イベント','成立']; st.dataframe(ev[['日付','イベント']].sort_values('日付',ascending=False),hide_index=True,use_container_width=True)
+    export=pd.concat([frames[t].reindex(idx).assign(銘柄=t,名称=labels[t]) for t in frames]).rename_axis('日付').reset_index(); st.download_button('全比較銘柄の日次マネーフローCSV',export.to_csv(index=False).encode('utf-8-sig'),f'flow37_{stock_sector}_{asof.date()}.csv','text/csv',key='flow37csv')
+    st.download_button('選択銘柄のイベントCSV',ev.to_csv(index=False).encode('utf-8-sig'),f'flow37_events_{t}.csv','text/csv',key='flow37eventcsv')
+    report=f'【v{VERSION} マネーフロー相談】{stock_sector}｜{asof.date()}｜{coverage}\n比較母集団 {len(frames)}銘柄、表示 {len(selected)}銘柄。日次順位は基準日現在の候補内。実資金流入額ではない。\n'+table[cols].rename(columns=rename).to_csv(index=False)+'\n【日次推移：表示銘柄】\n'+export.loc[export['銘柄'].isin(selected)].to_csv(index=False)+'\n【相談】強さ・改善・売買圧力の水準と変化、欠損・週足確認を分け、上昇保証や購入推奨なしで説明してください。'
+    with st.expander('ChatGPT相談用コピー'): st.code(report,language=None); st.download_button('相談テキスト保存',report.encode('utf-8'),f'flow37_consult_{stock_sector}.txt','text/plain',key='flow37txt')
+    st.subheader('売買圧力悪化後の価格変化を検証（研究）')
+    st.caption('対市場・対業種20日RSがプラスの状態で、3指標の5日差が全てマイナスに転じた初日を警戒日とします。翌営業日始値から指定日数目終値まで評価。現在の上位10銘柄ではなく、全比較候補を使用します。')
+    h=st.selectbox('評価営業日',[5,10,20,60],index=2,key='flow37h'); years=st.selectbox('研究期間',[1,2,3,5],index=1,key='flow37years'); cost=st.number_input('片道費用（bp）',min_value=0.0,max_value=100.0,value=10.0,step=5.0,key='flow37cost')
+    if st.checkbox('悪化イベントの検証を実行',key='flow37study'):
+        trades,skips=flow_study37(frames,stock_details,market_df,sec,asof,h,asof-pd.DateOffset(years=years),cost)
+        if trades.empty: st.info('評価できる警戒事例なし。')
+        else:
+            p,q,r=st.columns(3); p.metric('事例数',len(trades)); q.metric('平均騰落率',f'{trades["騰落率(%)"].mean():+.2f}%'); r.metric('下落割合',f'{trades["騰落率(%)"].lt(0).mean()*100:.1f}%')
+            st.dataframe(trades.round(3),hide_index=True,use_container_width=True); st.write(f'平均業種差 {trades["業種差(pt)"].mean():+.2f}pt｜平均最大逆行 {trades["最大逆行(%)"].mean():.2f}%（始値から期間中安値）')
+            st.download_button('悪化イベント検証CSV',trades.to_csv(index=False).encode('utf-8-sig'),'flow37_study.csv','text/csv',key='flow37studycsv')
+        if not skips.empty: st.write('除外理由',skips.groupby('理由').size()); st.download_button('除外明細CSV',skips.to_csv(index=False).encode('utf-8-sig'),'flow37_skips.csv','text/csv',key='flow37skips')
+        st.caption('銘柄内の重複評価期間は除外。現在の所属・比較可能銘柄に限定されるため生存者バイアスあり。対照群・統計的有意性・実運用成績の検証ではなく、下落予測力を証明するものではありません。')
+
+
 def main():
     st.set_page_config(page_title='日米セクター改善・第2ステージ探索',page_icon='📈',layout='wide')
     st.title('日米セクター改善・第2ステージ探索'); st.caption(f'v{VERSION}｜市場 → セクター → 個別株 → 自動分析（ChatGPT不要）')
@@ -2093,7 +2266,7 @@ def main():
         market_diag={'ETF':benchmark,'セクター':'市場ETF',**market_quality}; export=pd.concat([pd.DataFrame([market_diag]),summary[[k for k in diagcols if k in summary]]],ignore_index=True); st.download_button('データ品質診断CSV（市場ETFを含む）',export.to_csv(index=False).encode('utf-8-sig'),f'quality_{market}.csv','text/csv')
     if errors:
         with st.expander('取得エラー'): st.write(errors)
-    a,b,c,timing,e,d=st.tabs(['① 市場とセクター','② 指標と週足の壁','③ セクター内の個別株','④ 押し目・再上昇検証','⑤ 自動分析レポート','⑥ ChatGPTに相談（任意）'])
+    a,b,c,timing,e,d,flow=st.tabs(['① 市場とセクター','② 指標と週足の壁','③ セクター内の個別株','④ 押し目・再上昇検証','⑤ 自動分析レポート','⑥ ChatGPTに相談（任意）','⑦ マネーフロー・資金循環'])
     with a:
         st.subheader('市場全体の現在地'); wm=mw.Close.rolling(30).mean(); delta=last(wm.diff(4)); dd=last((mx.Close/mx.High.rolling(252).max()-1)*100)
         p,q,r,s=st.columns(4); p.metric('市場20営業日',fmt(ret(mx.Close,20),suffix='%',signed=True)); q.metric('30週線',fmt(last(wm))); r.metric('30週線4週上昇率',fmt(slope_pct(last(wm),delta),3,'%',True)); s.metric('252日高値から',fmt(dd,suffix='%'))
@@ -2241,6 +2414,8 @@ def main():
                     if stock_errors:
                         with st.expander('取得できない個別株'): st.write(stock_errors)
                     st.caption('候補元：'+source)
+    with flow:
+        flow_view37(stock_table,stock_details,stock_sector,aligned,market_df,schedule,asof,unit,coverage)
     with timing:
         research_view36(stock_table,stock_details,stock_sector,aligned,market_df,schedule,asof,market,coverage)
         st.divider()
