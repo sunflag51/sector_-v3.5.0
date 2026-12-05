@@ -1,4 +1,4 @@
-"""v6.3.0 Stage 2 daily dashboard and independent research."""
+"""v6.3.1 Stage 2 daily dashboard and independent research."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='6.3.0'
+VERSION='6.3.1'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -822,7 +822,7 @@ def research_screen(st):
     with st.expander('市場・セクターの実チャート'):
         t=st.selectbox('表示するETF',list(o['info']),format_func=lambda t:t+' '+(US if market=='米国株' else JP).get(t,'市場'))
         charts(st,*o['info'][t],t)
-    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage630_market_{market}_{o["asof"].date()}.zip')
+    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage631_market_{market}_{o["asof"].date()}.zip')
     st.subheader('3. 個別銘柄をまとめて確認')
     eligible=sec.loc[sec.週足区分.isin([GROUP2,GROUP1]),'銘柄'].tolist(); names=sec.set_index('銘柄').名称.to_dict()
     research_all=st.checkbox('全セクター探索：現在の対象外セクターも含める',value=True)
@@ -921,13 +921,16 @@ def research_screen(st):
         st.warning('研究結果から自動で条件を変更しません。少数例、前後半の違い、銘柄の偏りを確認してください。')
     if 'research_zip' not in st.session_state:
         st.session_state.research_zip=report(o,r,study)
-    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage630_{market}_{o["asof"].date()}.zip')
+    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage631_{market}_{o["asof"].date()}.zip')
 
 # Daily screen: independent state and execution path; does not run the historical study.
-DAILY_LIMIT=20
+DAILY_LIMIT=20  # acquisition per sector, independent of display count
+DAILY_RANK_COUNTS=list(range(20,101,10))
+DAILY_GRAPH_COUNTS=[1,2,4,5,8,10,15,20,30,40,50,60,80,100]
 DAILY_FILTERS=['全銘柄（相対強さ順）','上昇候補（初動・道中・押し目）',*PHASES]
 
-def daily_rank(tab,etf='全セクター',phase=DAILY_FILTERS[0]):
+def daily_rank(tab,etf='全セクター',phase=DAILY_FILTERS[0],rank_count=20):
+    if rank_count not in DAILY_RANK_COUNTS: raise ValueError('表示順位は20〜100の10刻みで選択してください。')
     z=tab.copy()
     if etf!='全セクター': z=z[z.ETF.eq(etf)]
     if phase==DAILY_FILTERS[1]: z=z[z.上昇段階.isin(PHASES[:3])]
@@ -938,9 +941,15 @@ def daily_rank(tab,etf='全セクター',phase=DAILY_FILTERS[0]):
         z=z[z.週足区分.ne(UNKNOWN)&np.isfinite(pd.to_numeric(z['対市場63日RS%'],errors='coerce'))&pd.to_numeric(z.終値,errors='coerce').gt(0)]
     z=z.sort_values(['対市場63日RS%','対市場126日RS%','銘柄','保有比率%','ETF'],ascending=[False,False,True,False,True],na_position='last',kind='stable')
     # A stock listed in more than one group is shown once in the cross-sector view.
-    z=z.drop_duplicates('銘柄').head(DAILY_LIMIT).copy()
+    z=z.drop_duplicates('銘柄').head(rank_count).copy()
     z.insert(0,'順位',np.arange(1,len(z)+1) if phase!=PHASES[-1] else ['—']*len(z))
     return z
+
+def daily_page_bounds(total,size,page):
+    if total<0 or size not in DAILY_GRAPH_COUNTS: raise ValueError('グラフ表示件数が不正です。')
+    pages=max(1,(total+size-1)//size)
+    page=max(1,min(int(page),pages))
+    return pages,(page-1)*size,min(page*size,total)
 
 def daily_sectors(o):
     z=o['sectors'].copy().sort_values('対市場63日RS%',ascending=False,na_position='last',kind='stable')
@@ -972,21 +981,23 @@ def daily_comment(row):
 
 def daily_screen(st):
     st.header('日常確認｜初心者向け')
-    st.caption('研究用とは別画面です。市場と全セクターを一度に取得し、相対強さの上位20銘柄とグラフを表示します。')
-    market=st.radio('市場を選択',['米国株','日本株'],horizontal=True,key='daily_market630')
+    st.caption('研究用とは別画面です。市場と全セクターを一度に取得し、相対強さの上位20〜100銘柄とグラフを表示します。')
+    market=st.radio('市場を選択',['米国株','日本株'],horizontal=True,key='daily_market631')
+    rank_count=st.selectbox('ランキング表示件数',DAILY_RANK_COUNTS,format_func=lambda n:f'上位{n}銘柄',key='daily_rank_count631')
+    st.caption('表示件数は取得後にも変更できます。グラフの表示数はランキングの下で別に設定します。')
     with st.expander('取得設定（通常は変更不要）'):
-        force=st.checkbox('保存済み価格を使わず再取得',False,key='daily_force630')
+        force=st.checkbox('保存済み価格を使わず再取得',False,key='daily_force631')
         st.write('取得履歴は3年固定。各セクターの構成候補を上位20銘柄まで調べます。全上場銘柄のランキングではありません。')
-    if st.session_state.get('daily_market_result')!=market:
-        for k in ['daily_result630','daily_zip630']:st.session_state.pop(k,None)
-    if st.button('最新の全セクター・上位20銘柄・グラフを表示',type='primary',use_container_width=True,key='daily_run630'):
-        for k in ['daily_result630','daily_zip630']:st.session_state.pop(k,None)
+    if st.session_state.get('daily_market_result631')!=market:
+        for k in ['daily_result631','daily_zip631']:st.session_state.pop(k,None)
+    if st.button(f'最新の全セクター・上位{rank_count}銘柄・グラフを表示',type='primary',use_container_width=True,key='daily_run631'):
+        for k in ['daily_result631','daily_zip631']:st.session_state.pop(k,None)
         bar=st.progress(0.,text='分析を開始')
         try:
-            st.session_state.daily_result630=daily_run(market,force,lambda v,t:bar.progress(v,text=t)); st.session_state.daily_market_result=market
+            st.session_state.daily_result631=daily_run(market,force,lambda v,t:bar.progress(v,text=t)); st.session_state.daily_market_result631=market
         except Exception as e:st.error('取得・分析できませんでした。再実行してください。詳細：'+str(e))
         finally:bar.empty()
-    result=st.session_state.get('daily_result630')
+    result=st.session_state.get('daily_result631')
     if result is None:
         st.info('市場を選んで上のボタンを押してください。過去研究は実行しません。');return
     o,r=result; tab=r['tab']; day=o['asof'].date(); bm=o['info'][o['bench']][0]; ok=bool(market_ok(bm).iloc[-1]); expected=len(US if market=='米国株' else JP)
@@ -1001,47 +1012,50 @@ def daily_screen(st):
     st.subheader('2. 全セクターの強さランキング')
     st.caption('米国は11、日本は17セクター。市場に対する約3か月の相対強さ順です。')
     display(st,daily_sectors(o),['順位','銘柄','名称','ステージ','対市場63日RS%','対市場126日RS%','現在の特徴'])
-    st.subheader('3. 個別株 上位20銘柄')
-    st.caption('各セクターの構成候補上位20銘柄を比較し、対市場63日RS（約3か月）順に表示。上位でも下降・過熱の場合があります。判定保留は通常順位から除外します。')
+    st.subheader(f'3. 個別株 上位{rank_count}銘柄')
+    st.caption('各セクターの構成候補上位20銘柄を比較し、対市場63日RS（約3か月）順に表示。上位でも下降・過熱の場合があります。判定保留は通常順位から除外します。1セクターだけを選んだ場合は最大20銘柄です。')
     sectors=['全セクター']+r['counts'].ETF.tolist(); labels=r['counts'].set_index('ETF').セクター.to_dict()
-    etf=st.selectbox('比較する範囲',sectors,format_func=lambda t:t if t=='全セクター' else t+' '+labels[t],key='daily_etf630')
-    phase=st.selectbox('上昇段階で絞り込む',DAILY_FILTERS,key='daily_phase630')
-    q=daily_rank(tab,etf,phase)
+    etf=st.selectbox('比較する範囲',sectors,format_func=lambda t:t if t=='全セクター' else t+' '+labels[t],key='daily_etf631')
+    phase=st.selectbox('上昇段階で絞り込む',DAILY_FILTERS,key='daily_phase631')
+    q=daily_rank(tab,etf,phase,rank_count)
     scope=tab if etf=='全セクター' else tab[tab.ETF.eq(etf)]
     with st.expander('上昇段階別の銘柄数'):
         display(st,scope.groupby('上昇段階').銘柄.nunique().reindex(PHASES,fill_value=0).rename('銘柄数').reset_index())
     if q.empty:st.info('該当銘柄はありません。比較範囲または上昇段階を切り替えてください。')
     else:
-        st.write(f'{len(q)}銘柄を表示。' + ('判定保留の確認一覧（順位なし）' if phase==PHASES[-1] else '相対強さの順位であり、購入推奨順位ではありません。'))
+        st.write(f'設定：上位{rank_count}銘柄／実際の表示：{len(q)}銘柄。' + ('判定保留の確認一覧（順位なし）' if phase==PHASES[-1] else '相対強さの順位であり、購入推奨順位ではありません。'))
         display(st,q,['順位','銘柄','名称','セクター','上昇段階','対市場63日RS%','対業種63日RS%','現在の特徴'])
         st.markdown('**補助指標（同じ順位）**')
         display(st,q,['順位','銘柄','OBV20日変化%','CMF20','CMF20_5日差','MFI14','A/D20日変化%','CMFプラス日数20'])
         st.caption('OBV：上昇日・下降日の出来高の差。CMF：ゼロより上なら買い圧力優勢の目安。MFI：50を中間の目安にする。A/D：日中の値動きと出来高の累積。CMFとA/D20は同じ計算情報を含みます。OBV・A/Dの%は期間出来高で正規化した増減で、資金流入額ではありません。')
         st.subheader('4. 上位銘柄のグラフ（株価・RS・補助指標）')
-        days=st.selectbox('表示期間（営業日）',[60,120,252],index=1,key='daily_days630')
-        size=st.selectbox('1ページのグラフ数',[1,4,8,20],index=1,key='daily_size630')
-        pages=max(1,(len(q)+size-1)//size)
+        days=st.selectbox('表示期間（営業日）',[60,120,252],index=1,key='daily_days631')
+        size=st.selectbox('1ページのグラフ数',DAILY_GRAPH_COUNTS,index=2,format_func=lambda n:f'{n}銘柄ずつ',key='daily_size631')
+        pages,_,_=daily_page_bounds(len(q),size,1)
+        if size>20:st.warning('多数のグラフを同時表示すると端末が重くなることがあります。スマホでは4〜8銘柄ずつをおすすめします。')
         # Stable page key per filter avoids stale page outside the new ranking.
-        page=st.selectbox('表示ページ',list(range(1,pages+1)),format_func=lambda p:f'{p}ページ（{(p-1)*size+1}〜{min(p*size,len(q))}番目）',key=f'daily_page630_{market}_{etf}_{phase}_{size}_{pages}')
-        two=st.checkbox('PC向け2列表示',False,key='daily_two630'); holders=st.columns(2) if two else [st]
-        for i,(_,row) in enumerate(q.iloc[(page-1)*size:page*size].iterrows()):
+        page=st.selectbox('表示ページ',list(range(1,pages+1)),format_func=lambda p:f'{p}ページ（{(p-1)*size+1}〜{min(p*size,len(q))}番目）',key=f'daily_page631_{market}_{etf}_{phase}_{rank_count}_{size}_{len(q)}')
+        _,start,end=daily_page_bounds(len(q),size,page)
+        st.caption(f'グラフ表示：{start+1}〜{end}番目（{end-start}銘柄）／全{len(q)}銘柄・{pages}ページ')
+        two=st.checkbox('PC向け2列表示',False,key='daily_two631'); holders=st.columns(2) if two else [st]
+        for i,(_,row) in enumerate(q.iloc[start:end].iterrows()):
             key=(row.ETF,row.銘柄); dest=holders[i%len(holders)]
             dest.markdown(f'**{row["順位"]}位｜{row.銘柄} {row.名称}｜{row.上昇段階}**' if phase!=PHASES[-1] else f'**{row.銘柄} {row.名称}｜判定保留**')
             dest.write(daily_comment(row)); dest.caption(f'市場条件：{row["市場条件"]}／業種条件：{row["業種条件"]}／下落警戒：{row["警戒"]}')
-            if key in r['info'] and key in r['aux']:dest.plotly_chart(aux_figure(r['info'][key][0],r['aux'][key],row.銘柄+' / '+row.ETF,days),use_container_width=True,key=f'daily_chart630_{i}_{key[0]}_{key[1]}')
-        st.caption('赤＝陽線、緑＝陰線。グラフを切り替えても株価の再取得はしません。20銘柄の同時表示は端末によって重くなるため、初期表示は4銘柄です。')
+            if key in r['info'] and key in r['aux']:dest.plotly_chart(aux_figure(r['info'][key][0],r['aux'][key],row.銘柄+' / '+row.ETF,days),use_container_width=True,key=f'daily_chart631_{i}_{key[0]}_{key[1]}')
+        st.caption('赤＝陽線、緑＝陰線。グラフを切り替えても株価の再取得はしません。初期表示は4銘柄です。ランキング件数・グラフ数・ページは別々に変更できます。')
     with st.expander('取得状況・データ不足・構成銘柄の出典'):
         display(st,r['counts']); display(st,r['failures']); display(st,r['errors']); display(st,o['errors'])
-    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily630_{market}_{day}_top20.csv',mime='text/csv',key='daily_csv630')
-    if st.button('日常確認の相談ZIPを準備（研究なし）',key='daily_prepare630'):
-        with st.spinner('ZIPを作成中'):st.session_state.daily_zip630=report(o,r)
-    if 'daily_zip630' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip630,file_name=f'daily630_{market}_{day}.zip',key='daily_download630')
+    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily631_{market}_{day}_top{rank_count}_n{len(q)}.csv',mime='text/csv',key='daily_csv631')
+    if st.button('日常確認の相談ZIPを準備（研究なし）',key='daily_prepare631'):
+        with st.spinner('ZIPを作成中'):st.session_state.daily_zip631=report(o,r)
+    if 'daily_zip631' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip631,file_name=f'daily631_{market}_{day}.zip',key='daily_download631')
 
 def app():
     import streamlit as st
     st.set_page_config(page_title='第2ステージ 日常確認・研究',layout='wide')
     st.title('第2ステージ v'+VERSION)
-    mode=st.radio('使用目的',['日常確認（初心者用）','過去研究（従来の詳細画面）'],horizontal=True,key='mode630')
+    mode=st.radio('使用目的',['日常確認（初心者用）','過去研究（従来の詳細画面）'],horizontal=True,key='mode631')
     if mode=='日常確認（初心者用）':daily_screen(st)
     else:research_screen(st)
 
