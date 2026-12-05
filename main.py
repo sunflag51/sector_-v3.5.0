@@ -1,4 +1,4 @@
-"""v6.0.0 Stage 2 core research."""
+"""v6.1.0 Stage 2 condition research."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='6.0.0'
+VERSION='6.1.0'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -457,13 +457,13 @@ def overview(market,years,force=False):
             x,w,sh=make_features(raw[t],raw[bench],raw[bench],sc,asof); info[t]=(x,w,sh); q=latest_row(t,names.get(t,'市場'),x,sh,*notes[t]); rows.append(q)
         except Exception as e: rows.append({'銘柄':t,'名称':names.get(t,'市場'),'週足区分':UNKNOWN,'ステージ':'取得・計算不足','現在の特徴':str(e)})
     if bench not in info: raise ValueError('市場判定失敗')
-    tab=pd.DataFrame(rows); sectors=tab[tab.銘柄.ne(bench)].copy(); sectors['順']=sectors.週足区分.map({GROUP2:0,GROUP1:1,OUT:2,UNKNOWN:3}); sectors=sectors.sort_values(['順','対市場63日RS%'],ascending=[True,False]).drop(columns='順')
+    tab=pd.DataFrame(rows); tab['市場条件']='成立' if bool(market_ok(info[bench][0]).iloc[-1]) else '未成立'; tab['業種条件']=['対象外（市場自身）' if t==bench else ('判定保留' if t not in info else '成立' if bool(sector_ok(info[t][0]).iloc[-1]) else '未成立') for t in tab.銘柄]; sectors=tab[tab.銘柄.ne(bench)].copy(); sectors['順']=sectors.週足区分.map({GROUP2:0,GROUP1:1,OUT:2,UNKNOWN:3}); sectors=sectors.sort_values(['順','対市場63日RS%'],ascending=[True,False]).drop(columns='順')
     return dict(market=market,years=years,asof=asof,sc=sc,sessions=sessions,bench=bench,raw=raw,info=info,sectors=sectors,market_row=tab.iloc[0],errors=errors,log=log)
 
-def scan(o,etfs,limit,force=False):
+def scan(o,etfs,limit,force=False,research_all=False):
     from concurrent.futures import ThreadPoolExecutor
     start=time.perf_counter(); es=o['sectors'].set_index('銘柄'); etfs=list(dict.fromkeys(etfs))
-    if not etfs or len(etfs)*limit>800 or any(t not in o['info'] or es.at[t,'週足区分'] not in (GROUP2,GROUP1) for t in etfs): raise ValueError('対象セクターと最大800件の条件を確認してください')
+    if not etfs or len(etfs)*limit>800 or any(t not in o['info'] or (not research_all and es.at[t,'週足区分'] not in (GROUP2,GROUP1)) for t in etfs): raise ValueError('対象セクターと最大800件の条件を確認してください')
     def get(t):
         try:return t,members_for(o['market'],t),''
         except Exception as e:return t,None,str(e)
@@ -512,6 +512,148 @@ def event_study(o,r,horizon=20,cost_bp=10):
             out.append({'期間':period,'条件':s,'件数':n,'銘柄数':z.銘柄.nunique(),'プラス割合%':100*z['純騰落%'].gt(0).mean() if n else np.nan,'平均純騰落%':z['純騰落%'].mean(),'中央値%':z['純騰落%'].median(),'平均市場差pt':z['市場差pt'].mean(),'平均最大逆行%':z['最大逆行%'].mean(),'注意':'少数例' if n<30 else '参考値'})
     summary=pd.DataFrame(out); summary.attrs['設定']=f'保有期間 {horizon}営業日、片道{cost_bp}bp、前後半境界 {midpoint.date()}、同じ銘柄が複数業種にある場合はETFコード順の最初の1業種のみ。'; return summary,events
 
+# v6.1.0: fixed, prespecified comparisons. Live signal rules remain unchanged.
+HORIZONS=(5,10,20,60)
+FULL='全条件（個別シグナル独立）'
+SIMPLE='第2ステージのみ'
+
+
+def research_masks(x):
+    """Return masks and nested diagnostics, with no future outcome in any signal."""
+    stage=x.週区分.eq(GROUP2)
+    # Same available-data universe for alternatives; no missing slope/RS treated as weakness.
+    ready=(x[COLS[:4]+['MA20','MA50','MA200','ATR','市場63','市場126','業種63','株価騰落63']].notna().all(axis=1)
+           &x.MA200.shift(20).notna()&x.MA50.shift(10).notna()
+           &x['市場判定可能']&x['業種判定可能'])
+    common=stage&ready
+    gates={'中期RS・株価上昇':x.強さ,'日足上昇':x.日足健全,'市場条件':x.市場良好,'業種条件':x.業種良好,'下落警戒なし':~x.警戒,'上方乖離なし':~x.上方乖離}
+    def join(base,conditions):
+        for v in conditions: base=base&v
+        return base.fillna(False)
+    core=join(common,gates.values())
+    variants={('通常日',SIMPLE):common,
+              ('通常日','第2ステージ＋中期RS'):common&x.強さ,
+              ('通常日','第2ステージ＋中期RS＋日足上昇'):common&x.強さ&x.日足健全,
+              ('通常日','共通条件・形状を問わない'):core,
+              ('通常日','共通条件・シグナルなし'):core&x.形状シグナル.eq('')}
+    specs={INITIAL:(x.週突破, {'底固め形':x.週初動形,'週出来高1.5倍':x.突破出来高比.ge(1.5)}),
+           CONT:(x.日足突破, {'突破後4週超':x.突破後週数.gt(4),'日出来高1.5倍':x.出来高比.ge(1.5)}),
+           PULL:(x.価格反発, {'調整時出来高減少':x.接触時出来高減少,'反発時出来高1倍':x.出来高比.ge(1)})}
+    funnel={}
+    for s,(shape,extra) in specs.items():
+        volume_known=(x.突破出来高比.notna() if s==INITIAL else x.出来高比.notna())
+        if s==PULL: volume_known=volume_known&x.出来高比.shift(1).rolling(5,min_periods=5).count().eq(5)
+        steps=[('形状発生（全ステージ）',shape),('第2ステージ',stage),('必要データあり',ready),('出来高の比較可能',volume_known)]
+        steps+=list(extra.items())+list(gates.items())
+        current=pd.Series(True,index=x.index)
+        for k,(label,m) in enumerate(steps,1):
+            current=current&m.fillna(False); funnel[(s,k,label)]=current.copy()
+        # Strict independently evaluated event, no priority collision with other shapes.
+        allg={**extra,**gates}; base=common&shape&volume_known
+        variants[(s,FULL)]=join(base,allg.values())
+        variants[(s,'形状＋第2ステージのみ')]=base
+        for label in allg:
+            variants[(s,'除外：'+label)]=join(base,[v for k,v in allg.items() if k!=label])
+        if s==PULL:
+            variants[(s,'除外：出来高2条件')]=join(base,gates.values())
+        variants[(s,'旧版候補（優先順位あり）')]=x.候補.eq(s)&ready
+    return variants,funnel
+
+
+def research_context(x,m,s):
+    x=x.copy()
+    # For ablation, unknown context must not be mistaken for a failed condition.
+    x['市場判定可能']=(m.週区分.isin([GROUP2,GROUP1,OUT])&m.Close.notna()&m.MA30.notna()&m.MA30.shift(20).notna()).reindex(x.index).eq(True)
+    x['業種判定可能']=(s.週区分.isin([GROUP2,GROUP1,OUT])&s.Close.notna()&s.MA30.notna()&s.市場63.notna()&s.市場126.notna()).reindex(x.index).eq(True)
+    return x
+
+
+def outcomes(x,market,h,cost_bp,stop_pct,midpoint):
+    """Evaluate same entries under fixed horizon and stop. Gap-through fills at open."""
+    from numpy.lib.stride_tricks import sliding_window_view as windows
+    n=len(x); result=pd.DataFrame(index=x.index)
+    cols=['純騰落%','市場純騰落%','市場差pt','最大逆行%','最大上昇%','損切りあり純騰落%','損切り差pt','損切り発動','損切り時市場差pt','評価日','損切り方式評価日','翌営業日始値日','入口価格','評価価格','損切り方式評価価格']
+    if n<=h:return pd.DataFrame(columns=cols,index=x.index)
+    b=market.reindex(x.index); a=x[COLS[:4]].to_numpy(float); ba=b[COLS[:4]].to_numpy(float)
+    idx=np.arange(n-h); op=a[1:n-h+1,0]; ep=a[h:,3]; bop=ba[1:n-h+1,0]; bep=ba[h:,3]
+    lows=windows(a[1:,2],h); highs=windows(a[1:,1],h); opens=windows(a[1:,0],h)
+    valid=windows(np.isfinite(a[1:]).all(axis=1)&(a[1:]>0).all(axis=1)&np.isfinite(ba[1:]).all(axis=1)&(ba[1:]>0).all(axis=1),h).all(axis=1)
+    valid&=~((x.index[idx]<midpoint)&(x.index[idx+h]>=midpoint))
+    threshold=op*(1-stop_pct/100); hit=lows<=threshold[:,None]; stopped=hit.any(axis=1); j=np.where(stopped,hit.argmax(axis=1),h-1); exit_i=idx+1+j
+    exitprice=np.where(stopped,np.minimum(opens[idx,j],threshold),ep)
+    fee=cost_bp/10000
+    with np.errstate(divide='ignore',invalid='ignore'):
+        rr=(ep/op*(1-fee)/(1+fee)-1)*100; br=(bep/bop*(1-fee)/(1+fee)-1)*100
+        sr=(exitprice/op*(1-fee)/(1+fee)-1)*100
+        # On stop day use benchmark close for reference, not claimed simultaneous fill.
+        sb=(ba[exit_i,3]/bop*(1-fee)/(1+fee)-1)*100
+        mae=np.minimum(0,(lows.min(axis=1)/op-1)*100); mfe=np.maximum(0,(highs.max(axis=1)/op-1)*100)
+    result=pd.DataFrame({'純騰落%':rr,'市場純騰落%':br,'市場差pt':rr-br,'最大逆行%':mae,'最大上昇%':mfe,'損切りあり純騰落%':sr,'損切り差pt':sr-rr,'損切り発動':stopped,'損切り時市場差pt':sr-sb,'評価日':x.index[idx+h],'損切り方式評価日':x.index[exit_i],'翌営業日始値日':x.index[idx+1],'入口価格':op,'評価価格':ep,'損切り方式評価価格':exitprice},index=x.index[idx])
+    return result.loc[valid]
+
+
+def nonoverlap(mask,valid,h):
+    # Same exclusion convention as v6.0.0, even when stopped early.
+    ii=np.flatnonzero(mask.to_numpy(bool)&valid); selected=[]; last=-10000
+    for i in ii:
+        if i>last+h: selected.append(i); last=i
+    return np.asarray(selected,dtype=int)
+
+
+def research_study(o,r,cost_bp=10,stop_pct=5,progress=None):
+    midpoint=o['sessions'][len(o['sessions'])//2]; market=o['raw'][o['bench']]; bm=o['info'][o['bench']][0]
+    frames=[]; diagnostic=[]; variants_all=set(); selected_map=[]; seen=set(); skipped=[]
+    items=sorted(r['info'].items()); total=len(items)
+    for k,((etf,t),(x,w,sh)) in enumerate(items):
+        if progress and (k%10==0 or k==total-1):progress(k+1,total)
+        if t in seen:skipped.append({'銘柄':t,'ETF':etf,'理由':'重複銘柄・ETFコード順の最初のみ採用'});continue
+        seen.add(t); selected_map.append({'銘柄':t,'ETF':etf,'日足有効本数':int(x.Close.count())})
+        x=research_context(x,bm,o['info'][etf][0]); variants,funnel=research_masks(x); variants_all.update(variants)
+        for (s,step,label),mask in funnel.items():
+            for period,pm in [('全期間',np.ones(len(x),bool)),('前半',x.index<midpoint),('後半',x.index>=midpoint)]:
+                n=int((mask&pm).sum()); diagnostic.append({'銘柄':t,'ETF':etf,'形状':s,'期間':period,'段階':step,'条件':label,'日数':n,'該当銘柄':int(n>0)})
+        for h in HORIZONS:
+            ev=outcomes(x,market,h,cost_bp,stop_pct,midpoint); valid=x.index.isin(ev.index)
+            for (s,label),mask in variants.items():
+                indices=nonoverlap(mask,valid,h)
+                if not len(indices):continue
+                dates=x.index[indices]; z=ev.loc[dates].copy(); z.insert(0,'判定日',dates); z.insert(0,'期間',np.where(dates<midpoint,'前半','後半')); z.insert(0,'保有日数',h); z.insert(0,'比較条件',label); z.insert(0,'形状',s); z.insert(0,'ETF',etf); z.insert(0,'銘柄',t)
+                # Decision-day characteristics for examining success and failure.
+                for col in ['市場63','市場126','業種63','株価騰落63','出来高比','突破出来高比','突破後週数','距離20ATR','距離50ATR','週ステージ','市場良好','業種良好','強さ','日足健全','警戒','上方乖離','週初動形','接触時出来高減少']:
+                    z[col]=x[col].reindex(dates).to_numpy()
+                frames.append(z.reset_index(drop=True))
+    if not variants_all:raise ValueError('研究対象なし')
+    ids=['銘柄','ETF','形状','比較条件','保有日数','期間','判定日']
+    metrics=['純騰落%','市場純騰落%','市場差pt','最大逆行%','最大上昇%','損切りあり純騰落%','損切り差pt','損切り発動','損切り時市場差pt','評価日','損切り方式評価日','翌営業日始値日']
+    events=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame(columns=ids+metrics).astype({'純騰落%':float,'損切りあり純騰落%':float})
+    # Group once rather than repeatedly scanning a large event table.
+    agg={}; bysector=[]
+    for period,part in [('全期間',events),('前半',events[events.期間.eq('前半')]),('後半',events[events.期間.eq('後半')])]:
+        for (s,v,h),z in part.groupby(['形状','比較条件','保有日数'],sort=False):
+            agg[(period,s,v,h)]=stats610(z)
+        if period=='全期間':
+            for (etf,s,v,h),z in part.groupby(['ETF','形状','比較条件','保有日数'],sort=False):
+                if v in (FULL,SIMPLE,'旧版候補（優先順位あり）'):bysector.append({'ETF':etf,'形状':s,'比較条件':v,'保有日数':h,**stats610(z)})
+    out=[]
+    for period in ('全期間','前半','後半'):
+        for s,v in sorted(variants_all):
+            for h in HORIZONS:
+                out.append({'期間':period,'形状':s,'比較条件':v,'保有日数':h,**agg.get((period,s,v,h),stats610(events.iloc[:0]))})
+    summary=pd.DataFrame(out)
+    # Difference of group means is descriptive, not paired causal filter effect.
+    ref=summary[summary.比較条件.eq(FULL)][['期間','形状','保有日数','平均純騰落%','件数']].rename(columns={'平均純騰落%':'全条件平均%','件数':'全条件件数'})
+    summary=summary.merge(ref,on=['期間','形状','保有日数'],how='left'); summary['全条件との差pt']=summary['平均純騰落%']-summary['全条件平均%']
+    detail=pd.DataFrame(diagnostic); funnel=detail.groupby(['形状','期間','段階','条件'],as_index=False).agg(日数=('日数','sum'),銘柄数=('該当銘柄','sum')).sort_values(['形状','期間','段階'])
+    prev=funnel.groupby(['形状','期間']).日数.shift(); funnel['前段階から減少']=prev-funnel.日数; funnel['前段階通過率%']=100*funnel.日数/prev.replace(0,np.nan)
+    legacy=pd.concat([event_study(o,r,h,cost_bp)[0].assign(保有日数=h) for h in HORIZONS],ignore_index=True)
+    return dict(summary=summary,events=events,funnel=funnel,funnel_detail=detail,sector=pd.DataFrame(bysector),legacy=legacy,mapping=pd.DataFrame(selected_map),duplicates=pd.DataFrame(skipped,columns=['銘柄','ETF','理由']),settings=f'v{VERSION}｜片道{cost_bp}bp｜固定損切り{stop_pct}%（入口始値基準）｜保有期間5/10/20/60営業日｜前後半境界{midpoint.date()}｜現構成銘柄を使用・ETFコード順で銘柄重複除外。固定期間と損切りは同じ入口・同じ予定保有期間の比較。ギャップは始値、日中到達はストップ価格（滑りなし仮定）。損切り時市場差は同日の市場終値との参考比較。最大逆行・最大上昇は固定期間用。前後半境界跨ぎと予定保有期間欠損を除外。研究は現在の構成による選択・生存者バイアスあり。各条件のイベント集合は異なる、因果・最適値の証明ではない。条件除外比較は必要な日足・市場業種情報と比較可能な出来高がある日を共通対象とする。初動の短縮週は出来高比較不可。旧版条件比較は従来と同じ評価対象。')
+
+
+def stats610(z):
+    n=len(z); p=z['純騰落%']; stop=z['損切りあり純騰落%']; loss=p[p<0]
+    return {'件数':n,'銘柄数':z.銘柄.nunique(),'プラス割合%':100*p.gt(0).mean() if n else np.nan,'平均純騰落%':p.mean(),'中央値%':p.median(),'平均市場差pt':z['市場差pt'].mean(),'平均最大逆行%':z['最大逆行%'].mean(),'最悪純騰落%':p.min(),'損失平均%':loss.mean(),'損切りあり平均%':stop.mean(),'損切りありプラス割合%':100*stop.gt(0).mean() if n else np.nan,'損切り発動割合%':100*z['損切り発動'].mean() if n else np.nan,'損切り効果pt':z['損切り差pt'].mean(),'損切りあり最悪%':stop.min(),'注意':'検証なし' if not n else '少数例' if n<30 or z.銘柄.nunique()<10 else '参考値（独立標本ではない）'}
+
+
 def rank_rows(tab,mode):
     z=tab.copy()
     if mode in SIGNALS: z=z[z.候補.eq(mode)]
@@ -532,8 +674,9 @@ def report(o,r=None,study=None):
             for t,m in r['members'].items():
                 csv('構成一覧/'+t+'.csv',m['members']);
                 if m['rawfile'] is not None:z.writestr('公式原本/'+t+('.xlsx' if m['rawfile'].startswith(b'PK') else '.xls'),m['rawfile'])
-        if study is not None: csv('過去研究集計.csv',study[0]); csv('過去研究明細.csv',study[1]); z.writestr('過去研究設定.txt',str(study[0].attrs.get('設定',''))) 
-        z.writestr('注意.txt',f'v{VERSION} {o["market"]} {o["asof"].date()} 履歴{o["years"]}年\n現在の構成銘柄による研究。過去の保有銘柄・上場廃止・決算日・税・実約定は未対応。過去研究は翌日始値から固定期間終値、実ポートフォリオではない。各閾値は暫定。')
+        if study is not None:
+            csv('過去研究集計.csv',study['summary']); csv('過去研究明細.csv',study['events']); csv('条件通過件数.csv',study['funnel']); csv('条件通過銘柄別.csv',study['funnel_detail']); csv('セクター別研究.csv',study['sector']); csv('旧版条件比較.csv',study['legacy']); csv('研究対象銘柄.csv',study['mapping']); csv('研究重複除外.csv',study['duplicates']); z.writestr('過去研究設定.txt',study['settings'])
+        z.writestr('注意.txt',f'v{VERSION} {o["market"]} {o["asof"].date()} 履歴{o["years"]}年\n現在の構成銘柄による研究。過去の保有銘柄・上場廃止・決算日・税・実約定は未対応。過去研究は翌日始値から固定期間終値と固定損切りの比較、実ポートフォリオではない。各閾値は暫定。')
     return buf.getvalue()
 
 SECTOR_COLS=['銘柄','名称','ステージ','現在の特徴','対市場63日RS%','対市場126日RS%','30週線4週変化%','週抵抗線']
@@ -577,10 +720,10 @@ def app():
         st.caption('条件の数値は固定した研究用仮説。設定を増やさず、過去研究で確認します。')
     settings=(market,years)
     if st.session_state.get('settings')!=settings:
-        for key in ['o','r','study']:st.session_state.pop(key,None)
+        for key in ['o','r','study','research_zip']:st.session_state.pop(key,None)
         st.session_state.settings=settings
     if st.button('① 市場・全セクターを確認',type='primary'):
-        for key in ['o','r','study']:st.session_state.pop(key,None)
+        for key in ['o','r','study','research_zip']:st.session_state.pop(key,None)
         try:
             with st.spinner('市場とセクターを計算中'):st.session_state.o=overview(market,years,force)
         except Exception as e:st.error(str(e))
@@ -595,16 +738,19 @@ def app():
     with st.expander('市場・セクターの実チャート'):
         t=st.selectbox('表示するETF',list(o['info']),format_func=lambda t:t+' '+(US if market=='米国株' else JP).get(t,'市場'))
         charts(st,*o['info'][t],t)
-    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage600_market_{market}_{o["asof"].date()}.zip')
+    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage610_market_{market}_{o["asof"].date()}.zip')
     st.subheader('3. 個別銘柄をまとめて確認')
     eligible=sec.loc[sec.週足区分.isin([GROUP2,GROUP1]),'銘柄'].tolist(); names=sec.set_index('銘柄').名称.to_dict()
-    if not eligible:st.info('対象セクターなし。無理に探索しません。');return
-    picks=st.multiselect('分析するセクター',eligible,default=strong or eligible,format_func=lambda t:t+' '+names[t]); limit=st.selectbox('各セクターの銘柄数',[10,20,40,80],index=1)
+    research_all=st.checkbox('過去研究：現在の対象外セクターも含める',value=years==6)
+    available=[t for t in sec.銘柄 if t in o['info']] if research_all else eligible
+    if not available:st.info('対象セクターなし。過去研究の場合は全セクターを選択できます。');return
+    st.caption('全セクター研究は過去に成立した条件を調べるため。現在の候補条件は変えません。')
+    picks=st.multiselect('分析するセクター',available,default=available if research_all else (strong or eligible),format_func=lambda t:t+' '+names[t],key='sectors_all' if research_all else 'sectors_live'); limit=st.selectbox('各セクターの銘柄数',[10,20,40,80],index=1)
     st.caption('公式保有一覧の上位を優先。日本株で取得できない場合はJPX業種分類の代表銘柄（ETF保有ではない）。最大800件。')
     if st.button('② 個別株を一括探索',disabled=not picks or len(picks)*limit>800,type='primary'):
-        for key in ['r','study']:st.session_state.pop(key,None)
+        for key in ['r','study','research_zip']:st.session_state.pop(key,None)
         try:
-            with st.spinner('個別株を計算中'):st.session_state.r=scan(o,picks,limit,force)
+            with st.spinner('個別株を計算中'):st.session_state.r=scan(o,picks,limit,force,research_all=research_all)
         except Exception as e:st.error(str(e))
     r=st.session_state.get('r')
     if r is None:return
@@ -621,13 +767,52 @@ def app():
         chosen=st.selectbox('詳しく確認する銘柄',keys,format_func=lambda k:k[1]+' '+str(names2[k])+' / '+k[0]); detail=q[(q.ETF==chosen[0])&(q.銘柄==chosen[1])].iloc[0]; st.write(f'{detail["ステージ"]}｜{detail["現在の特徴"]}｜市場条件 {detail["市場条件"]}｜業種条件 {detail["業種条件"]}')
         charts(st,*r['info'][chosen],chosen[1]);
         with st.expander('数値とデータ品質'):display(st,pd.DataFrame({'項目':detail.index,'値':detail.values}))
-    st.subheader('5. 過去研究（固定条件の検証）'); st.caption('現在の構成銘柄を過去に適用した参考研究。上場廃止・過去の構成変更を含まないため実運用成績ではありません。')
-    horizon=st.selectbox('翌営業日始値から何営業日後の終値か',[5,10,20,60],index=2); cost=st.number_input('片道取引コスト（bp、10bp＝0.1%）',0,100,10)
-    if st.button('③ 過去の成功・失敗を検証'):
-        with st.spinner('過去イベントを集計中'): st.session_state.study=(horizon,cost,event_study(o,r,horizon,cost))
-    saved=st.session_state.get('study'); study=None
-    if saved:
-        h,c,study=saved; st.write(f'実行済み：{h}営業日後、片道{c}bp'); display(st,study[0]); st.caption('比較は同じ第2ステージ・市場業種・強さ条件を満たす通常日。銘柄ごと同じ条件内の保有期間は重複させません。前後半は期間境界をまたぐ事例を除外。比較は無作為化試験ではありません。')
-    st.download_button('相談ZIPを保存',report(o,r,study),file_name=f'stage600_{market}_{o["asof"].date()}.zip')
+    st.subheader('5. 過去研究（条件の有効性を比較）')
+    st.caption('現在の構成銘柄による参考研究。上場廃止・過去構成変更・資金配分は未対応。条件を最適化せず、決めた比較を一括実行します。')
+    cost=st.number_input('片道取引コスト（bp、10bp＝0.1%）',0,100,10)
+    stop=st.number_input('研究用固定損切り（入口価格から%）',min_value=1.,max_value=20.,value=5.,step=1.)
+    st.caption('5・10・20・60営業日を一括比較。損切りは同一入口で比較し、窓を開けた下落は始値で評価します。実際の約定を保証しません。')
+    if st.button('③ 過去研究を一括実行',type='primary'):
+        st.session_state.pop('study',None); st.session_state.pop('research_zip',None)
+        bar=st.progress(0,text='条件別の過去研究')
+        try:
+            study=research_study(o,r,cost,stop,lambda i,n:bar.progress(i/n,text=f'研究中 {i}/{n}'))
+            st.session_state.study=study; bar.empty()
+        except Exception as e:bar.empty();st.error(str(e))
+    study=st.session_state.get('study')
+    if study is not None:
+        st.caption(study['settings']); st.write(f'研究対象：{len(study["mapping"])}銘柄、明細{len(study["events"]):,}件（複数条件・期間で同一事例を含む）')
+        st.markdown('**① 初動・道中・押し目の条件通過件数**')
+        sh=st.radio('研究する形状',SIGNALS,horizontal=True,key='study_shape')
+        ff=study['funnel']; display(st,ff[ff.形状.eq(sh)&ff.期間.eq('全期間')],['段階','条件','日数','銘柄数','前段階から減少','前段階通過率%'])
+        st.caption('日数は銘柄×営業日の合計で取引件数ではありません。前段階からの減少は追加条件の順序に依存します。出来高比較不可（初動の短縮週等）は別段階で除外します。')
+        st.markdown('**② 一つずつ条件を外した場合**')
+        hh=st.selectbox('表示する保有日数',HORIZONS,index=2); per=st.radio('表示期間',['全期間','前半','後半'],horizontal=True)
+        ss=study['summary']; q=ss[ss.形状.eq(sh)&ss.期間.eq(per)&ss.保有日数.eq(hh)]
+        cols=['比較条件','件数','銘柄数','プラス割合%','平均純騰落%','中央値%','平均市場差pt','平均最大逆行%','全条件との差pt','注意']
+        display(st,q,cols)
+        st.caption('「除外：市場条件」等はその条件だけを外す比較。事例集合が違うため、成績差だけで不要と断定しません。全条件は形状を独立判定し、旧版候補は従来優先順位です。')
+        st.markdown('**③ 基本の第2ステージとの比較**')
+        display(st,ss[ss.形状.eq('通常日')&ss.期間.eq(per)&ss.保有日数.eq(hh)],cols)
+        st.markdown('**④ 5・10・20・60営業日比較（全条件）**')
+        display(st,ss[ss.比較条件.eq(FULL)&ss.期間.eq(per)],['形状','保有日数','件数','平均純騰落%','中央値%','平均市場差pt','注意'])
+        st.markdown('**⑤ 損切りあり・なし（同じ入口）**')
+        display(st,q,['比較条件','件数','平均純騰落%','損切りあり平均%','損切り効果pt','損切り発動割合%','最悪純騰落%','損切りあり最悪%','注意'])
+        st.caption('効果ptがプラスなら同じ入口の固定保有より改善。途中で損切りしても次の入口を早めないため同一入口の比較です。')
+        with st.expander('⑥ セクター別・前後半・旧版条件の結果'):
+            zz=study['sector']; display(st,zz[zz.保有日数.eq(hh)] if len(zz) else zz)
+            display(st,ss[ss.形状.eq(sh)&ss.比較条件.eq(FULL)&ss.保有日数.eq(hh)])
+            display(st,study['legacy'][study['legacy'].保有日数.eq(hh)])
+        with st.expander('⑦ 成功例と失敗例（判定時の数値）'):
+            ev=study['events']; z=ev[ev.形状.eq(sh)&ev.比較条件.eq(FULL)&ev.保有日数.eq(hh)&(True if per=='全期間' else ev.期間.eq(per))]
+            cs=['銘柄','ETF','判定日','純騰落%','損切りあり純騰落%','最大逆行%','市場63','市場126','業種63','出来高比','突破出来高比','距離20ATR','突破後週数']
+            if z.empty:st.info('該当する検証事例はありません。')
+            else:
+                st.write('利益上位'); display(st,z[z['純騰落%'].gt(0)].nlargest(10,'純騰落%'),cs)
+                st.write('損失上位'); display(st,z[z['純騰落%'].lt(0)].nsmallest(10,'純騰落%'),cs)
+        st.warning('研究結果から自動で条件を変更しません。少数例、前後半の違い、銘柄の偏りを確認してください。')
+    if 'research_zip' not in st.session_state:
+        st.session_state.research_zip=report(o,r,study)
+    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage610_{market}_{o["asof"].date()}.zip')
 
 if __name__=='__main__':app()
