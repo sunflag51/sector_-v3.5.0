@@ -1,4 +1,4 @@
-"""v5.0.0 Sector-first research. New stage engine/UI; reused data adapters only."""
+"""v5.1.1 Sector-first RS line research. New stage engine/UI; reused data adapters only."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='5.0.0'
+VERSION='5.1.1'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -319,6 +319,89 @@ def daily_features(d,base,sector):
     x['押し目']=np.select([x.接触.isna(),x.価格反発.eq(True),x.価格反発経過.le(5)&x.接触経過.ge(x.価格反発経過),x.接触.eq(True),recent.eq(True),x.接近.eq(True),x.距離20ATR.gt(3)],['判定不足','価格反発（当日）','反発後','支持線接触','押し目形成・反発待ち','支持線接近','上方乖離'],default='通常監視')
     return x
 
+# Research hypotheses, not optimized thresholds. Percent means relative price ratio.
+RS_TOUCH=1.0
+RS_EXTEND=3.0
+RS_GC_RECENT=30
+RS_MIN_INTERVAL=5
+RS_MAX_INTERVAL=30
+RS_REBOUND_WINDOW=5
+RS_REBOUND_MIN=0.2
+
+def rs_line_features(ratio,groups):
+    """Causal RS20/RS50 golden cross and subsequent support episodes."""
+    ratio=ratio.replace([np.inf,-np.inf],np.nan).where(ratio.gt(0))
+    m20=ratio.rolling(20).mean(); m50=ratio.rolling(50).mean()
+    gap=(ratio/m20-1)*100; gap50=(ratio/m50-1)*100
+    spread=(m20/m50-1)*100
+    gc=m20.gt(m50)&m20.shift().le(m50.shift())&m50.shift().notna()
+    dc=m20.lt(m50)&m20.shift().ge(m50.shift())&m50.shift().notna()
+    valid=ratio.notna()&m20.notna()&m50.notna()&m20.shift().notna()&m50.shift().notna()
+    slope20=(m20/m20.shift(5)-1)*100; slope50=(m50/m50.shift(5)-1)*100
+    ret1=ratio.pct_change(fill_method=None)*100
+    active=last_gc=last_dc=above=None; contact=None; rebounds=[]; excursion=False; rows=[]; prior_group=None
+    idx=ratio.index
+    for i,(r,a,b,d20,d50,sp,u,d,ok,s20,s50,change,g) in enumerate(zip(ratio,m20,m50,gap,gap50,spread,gc,dc,valid,slope20,slope50,ret1,groups)):
+        event=''; bounce=False; touch_event=False; touch_date=pd.NaT; above_event=False
+        if g!=GROUP2 or prior_group!=GROUP2: contact=None; rebounds=[]; excursion=False
+        if not ok:
+            active=above=contact=None; rebounds=[]; excursion=False; status='RSデータ不足'; cross='不明'
+        else:
+            if u:
+                active=last_gc=i; above=contact=None; rebounds=[]; excursion=False; event='RS20がRS50を上抜け（GC）'
+            if d: last_dc=i; event='RS20がRS50を下抜け（DC）'
+            if a<=b: active=above=contact=None; rebounds=[]; excursion=False
+            if active is not None and r>a and above is None:
+                above=i; above_event=True
+            if r<a: contact=None; rebounds=[]; excursion=False
+            age=i-active if active is not None else np.nan
+            cross='GC後・RS20>RS50' if active is not None else 'RS20>RS50・GC履歴未確認' if a>b else 'RS20とRS50同値' if a==b else 'RS20<RS50'
+            ready=active is not None and above is not None and r>=a and a>b and s20>0 and s50>=0
+            if g==GROUP2 and ready:
+                if d20>RS_TOUCH: excursion=True
+                if contact is not None and i-contact>RS_REBOUND_WINDOW: contact=None
+                if excursion and 0<=d20<=RS_TOUCH and contact is None:
+                    contact=i; touch_event=True; excursion=False
+                if contact is not None and 0<i-contact<=RS_REBOUND_WINDOW and change>=RS_REBOUND_MIN and 0<d20<=RS_EXTEND and (not rebounds or i-rebounds[-1]>=RS_MIN_INTERVAL):
+                    bounce=True; touch_date=idx[contact]; rebounds.append(i); contact=None; excursion=d20>RS_TOUCH
+            else: contact=None; excursion=False; rebounds=[]
+            rebounds=[j for j in rebounds if i-j<90]
+            intervals=np.diff(rebounds[-3:]); maxgap=num(gap.iloc[rebounds[-3]:i+1].max()) if len(rebounds)>=3 else np.nan
+            regular=len(intervals)==2 and min(intervals)>=RS_MIN_INTERVAL and max(intervals)<=RS_MAX_INTERVAL and max(intervals)<=2*min(intervals) and i-rebounds[-1]<=RS_MAX_INTERVAL and maxgap<=RS_EXTEND
+            if g not in (GROUP2,GROUP1): status='ステージ対象外・保留'
+            elif a<=b: status='RS20≤RS50・GC待ち／逆転警戒'
+            elif active is None: status='RS20>RS50・GC履歴未確認'
+            elif r<a: status='RS20下抜け・警戒'
+            elif r==a and above is None: status='GC後・RS20上側待ち'
+            elif d20>RS_EXTEND: status='RS20上方乖離'
+            elif g==GROUP1: status='移行監視・GC後RS20上' if r>a else '移行監視・RS20付近'
+            elif s20<=0 or s50<0 or not np.isfinite([s20,s50]).all(): status='RS平均線傾き不足'
+            elif bounce: status='RS20反発確認（当日）'
+            elif contact is not None: status='RS20接近・反発待ち'
+            elif regular: status='RS20規則的反発候補'
+            elif rebounds and i-rebounds[-1]<=5: status='RS20反発後'
+            elif 0<=d20<=RS_TOUCH: status='RS20付近・監視'
+            elif age<=RS_GC_RECENT: status='GC後・初動監視'
+            else: status='GC後・RS上昇維持'
+        intervals=np.diff(rebounds[-3:]); maxgap=num(gap.iloc[rebounds[-3]:i+1].max()) if len(rebounds)>=3 else np.nan
+        regular=len(intervals)==2 and min(intervals)>=RS_MIN_INTERVAL and max(intervals)<=RS_MAX_INTERVAL and max(intervals)<=2*min(intervals) and i-rebounds[-1]<=RS_MAX_INTERVAL and maxgap<=RS_EXTEND
+        rows.append(dict(RSライン=r,RS20平均=a,RS50平均=b,RS20乖離=d20,RS50乖離=d50,RS平均線差=sp,RS20傾き5日=s20,RS50傾き5日=s50,GC最終日=idx[last_gc] if last_gc is not None else pd.NaT,DC最終日=idx[last_dc] if last_dc is not None else pd.NaT,有効GC日=idx[active] if active is not None else pd.NaT,GC経過日=i-active if active is not None else np.nan,GC後RS20上側確認日=idx[above] if above is not None else pd.NaT,GC状態=cross,GCイベント=bool(ok and u),DCイベント=bool(ok and d),GC後上側確認イベント=above_event,クロスイベント=event,RS20接触イベント=touch_event,RS20反発イベント=bounce,反発時接触日=touch_date,RS20最終反発日=idx[rebounds[-1]] if rebounds else pd.NaT,RS20反発回数90日=len(rebounds),直近反発間隔=int(intervals[-1]) if len(intervals) else np.nan,前回反発間隔=int(intervals[-2]) if len(intervals)>1 else np.nan,規則的反発候補=bool(regular),反発区間最大乖離=maxgap,RS状況=status,判定週足区分=g))
+        prior_group=g
+    return pd.DataFrame(rows,index=idx)
+
+RS_EXPORT=['RS状況','GC状態','GC最終日','DC最終日','有効GC日','GC経過日','GC後RS20上側確認日','RS平均線差','RS20乖離','RS50乖離','RS20傾き5日','RS50傾き5日','RS20最終反発日','RS20反発回数90日','直近反発間隔','前回反発間隔','規則的反発候補','反発区間最大乖離','GCイベント','DCイベント','RS20反発イベント']
+
+def add_rs_research(x,base,sector,sh,d):
+    groups=sh['区分'].reindex(x.index,method='ffill').fillna(UNKNOWN) if len(sh) else pd.Series(UNKNOWN,index=x.index)
+    for label,b in [('市場',base),('業種',sector)]:
+        # Benchmark self comparison is not meaningful; identify by input identity.
+        ratio=x.Close/b.Close.reindex(x.index)
+        q=rs_line_features(ratio,groups)
+        if d is b:
+            q['RS状況']='自己比較・対象外'; q['GC状態']='対象外'; q['規則的反発候補']=False
+        x=pd.concat([x,q.add_prefix(label+'線_')],axis=1)
+    return x
+
 def describe(z,stage):
     g=stage['区分']; a=num(z['市場RS20']); b=num(z['市場RS60']); delta=num(z['市場RS改善']); p=num(z['圧力'])
     strength='RS不足' if not np.isfinite([a,b,delta]).all() else '強さ・勢い改善' if a>0 and b>0 and delta>0 else '強いが減速' if a>0 and b>0 and delta<=0 else '短期回復・長期不足' if a>0 else '相対弱いが改善' if delta>0 else '相対弱い・減速'
@@ -330,12 +413,15 @@ def describe(z,stage):
     return strength,next_step
 
 def analyze(t,d,base,sector,sc,asof,name='',quality_note='',jump=''):
-    w=weekly(d,sc,asof); sh=stage_history(w); x=daily_features(d,base,sector); z=x.iloc[-1]
+    w=weekly(d,sc,asof); sh=stage_history(w); x=daily_features(d,base,sector); x=add_rs_research(x,base,sector,sh,d); z=x.iloc[-1]
     a=sh.iloc[-1].to_dict() if len(sh) else {'区分':UNKNOWN,'ステージ':'週足不足','判定理由':'週足なし'}
     # Stale / missing final weekly observation must not masquerade as current stage.
     if pd.isna(z.Close): a.update(区分=UNKNOWN,ステージ='最新価格不足',判定理由='最新確定日価格なし')
     strength,next_step=describe(z,a)
     out={'銘柄':t,'名称':name,**a,'特徴':strength,'日足状況':z['押し目'],'次の確認':next_step,'終値':z.Close,'株価20日%':z.騰落20,'対市場RS20%':z.市場RS20,'対市場RS60%':z.市場RS60,'RS改善5日pt':z.市場RS改善,'対業種RS20%':z.業種RS20,'対業種RS60%':z.業種RS60,'業種RS改善pt':z.業種RS改善,'売買圧力4':z.圧力,'CMF20':z.CMF,'OBV20':z.OBV20,'ATR':z.ATR,'10日線':z.MA10,'20日線':z.MA20,'50日線':z.MA50,'200日線':z.MA200,'10日距離ATR':z.距離10ATR,'20日距離ATR':z.距離20ATR,'50日距離ATR':z.距離50ATR,'反発日':z.価格反発日,'反発経過日':z.価格反発経過,'直前日足高値':x.High.iloc[-1],'週確定日':str(w.index[-1].date()) if len(w) else '不明','基準日':str(asof.date()),'価格品質':quality_note,'未解決急変':jump,'日足有効本数':int(x.Close.count()),'直近252日不足':int(252-x.Close.tail(252).count())}
+    for label in ('市場','業種'):
+        for k in RS_EXPORT: out[label+'線_'+k]=z[label+'線_'+k]
+        out[label+'線_価格反発同日確認']='成立' if a['区分']==GROUP2 and z[label+'線_RS20反発イベント'] and z['価格反発']==True and num(z['圧力'])>=3 else '未確認'
     out['出来高確認']='不明' if not np.isfinite(num(out.get('突破出来高比'))) else '1.5倍以上' if out['突破出来高比']>=1.5 else '1.5倍未満'
     # Separate daily risk flag, never changes the weekly stage itself.
     out['日足警戒']='不明' if not np.isfinite([num(z.MA50),num(z.ATR)]).all() else '50日線を1ATR超下回る' if z.Close<z.MA50-z.ATR else 'なし（限定条件）'
@@ -467,10 +553,10 @@ def f(v,unit='',n=2):
 
 def summary_text(o,r=None):
     market=o['market_row'].iloc[0]; lines=[f'【v{VERSION} 第2ステージ・セクター先行研究】{o["market"]} {o["asof"].date()}',f'市場: {market.ステージ} / 20日騰落 {f(market.get("株価20日%"),"%")}',f'全セクター: {len(o["sectors"])} / A 第2ステージ {sum(o["sectors"].区分.eq(GROUP2))} / B 移行監視 {sum(o["sectors"].区分.eq(GROUP1))}', '第2ステージは独自の確定週足ルール。RS・売買圧力は補助。']
-    for _,s in o['sectors'].iterrows(): lines.append(f'{s.銘柄} {s.名称} | {s.区分} / {s.ステージ} | {s.get("特徴","不明")} | RS20 {f(s.get("対市場RS20%"),"%")} / RS60 {f(s.get("対市場RS60%"),"%")} / 日足 {s.get("日足状況","不明")}')
+    for _,s in o['sectors'].iterrows(): lines.append(f'{s.銘柄} {s.名称} | {s.区分} / {s.ステージ} | {s.get("特徴","不明")} | RS20 {f(s.get("対市場RS20%"),"%")} / RS60 {f(s.get("対市場RS60%"),"%")} / 日足 {s.get("日足状況","不明")} / RS線 {s.get("市場線_RS状況","不明")} / GC {s.get("市場線_GC状態","不明")} / RS20乖離 {f(s.get("市場線_RS20乖離"),"%")}')
     if r:
         lines += [f'選択ETF {r["etf"]} | {r["m"]["source"]}',f'一覧日 {r["m"]["day"]} / {r["status"]} / {r["m"]["basis"]}',r['m']['note'],str(r['breadth']), '比率は一覧時点の参考。実資金流入・実寄与ではない。']
-        for _,s in r['tab'][r['tab'].区分.isin([GROUP2,GROUP1])].sort_values('対業種RS20%',ascending=False).head(10).iterrows(): lines.append(f'{s.銘柄} {s.名称} | {s.ステージ} | {s.日足状況} | 業種RS20 {f(s["対業種RS20%"],"%")} | {s.次の確認}')
+        for _,s in r['tab'][r['tab'].区分.isin([GROUP2,GROUP1])].sort_values('対業種RS20%',ascending=False).head(10).iterrows(): lines.append(f'{s.銘柄} {s.名称} | {s.ステージ} | {s.日足状況} | 業種RS20 {f(s["対業種RS20%"],"%")} | 業種RS線 {s.get("業種線_RS状況","不明")} | {s.次の確認}')
     return '\n'.join(lines)
 
 def report_zip(o,r=None,detail=None):
@@ -478,6 +564,10 @@ def report_zip(o,r=None,detail=None):
     histories=[]
     for t,(x,w,sh) in o['info'].items(): histories.append(sh.tail(156).rename_axis('週確定日').reset_index().assign(銘柄=t))
     if histories: tables['全セクター週足判定履歴']=pd.concat(histories,ignore_index=True)
+    def rs_history(info):
+        return pd.concat([x.reindex(columns=['Close']+[c for c in x if c.startswith(('市場線_','業種線_'))]).tail(252).rename_axis('日付').reset_index().assign(銘柄=t) for t,(x,w,sh) in info.items()],ignore_index=True)
+    if o['info']: tables['全セクターRSライン履歴']=rs_history(o['info'])
+    if r and r['info']: tables['個別RSライン履歴']=rs_history(r['info'])
     if r:
         tables.update({'ETF内全分析':r['tab'],'構成一覧':r['m']['members'],'保有情報':pd.DataFrame([{k:r['m'][k] for k in ['day','basis','source','note','verified']}]),'上昇の広がり':pd.DataFrame([r['breadth']]),'個別取得エラー':r['errors'],'個別取得方式':r['log'],'保有除外':r['m']['excluded']})
         if detail in r['info']:
@@ -486,6 +576,7 @@ def report_zip(o,r=None,detail=None):
     with zipfile.ZipFile(b,'w',zipfile.ZIP_DEFLATED) as z:
         for n,df in tables.items(): z.writestr(n+'.csv',df.to_csv(index=False,na_rep='不明').encode('utf-8-sig'))
         z.writestr('相談文.txt',summary_text(o,r))
+        z.writestr('RS研究設定.txt',f'RSライン=株価/比較ETF。RS20/50は20日・50日単純移動平均。GC=RS20がRS50を下から上抜け。GC後にRSライン>RS20を確認（当日既に上なら当日）。平均線逆転・同値・欠損で有効GC解除。初動表示={RS_GC_RECENT}営業日以内。上側接触0〜+{RS_TOUCH}%、反発は別日{RS_REBOUND_WINDOW}日以内、RS前日比+{RS_REBOUND_MIN}%以上、RS20上かつ乖離{RS_EXTEND}%以下。RS20傾き正、RS50傾き非負。A内のみ。RSラインがRS20下、傾き不足、A解除で反発履歴リセット。反発間隔{RS_MIN_INTERVAL}〜{RS_MAX_INTERVAL}日、直近2間隔の最大/最小<=2、直近3反発から現在までのRS20最大乖離{RS_EXTEND}%以下。研究仮説・未検証。')
         if r and r['m']['rawfile'] is not None and r['m']['note'].startswith('公式組入一覧取得・解析不可'):
             raw=r['m']['rawfile']; ext='.xlsx' if raw.startswith(b'PK') else '.xls' if raw.startswith(b'\xd0\xcf') else '.bin'; z.writestr('解析できなかった公式組入原本'+ext,raw)
     return b.getvalue()
@@ -504,9 +595,9 @@ def app():
     if run:
         try:
             with st.spinner('市場・全セクターを分析中'): o=overview(market,years,force)
-            st.session_state['overview5']=o; st.session_state.pop('members5',None)
+            st.session_state['overview511']=o; st.session_state.pop('members511',None)
         except Exception as e: st.error('市場分析失敗。以前の結果は更新していません。 '+str(e))
-    o=st.session_state.get('overview5')
+    o=st.session_state.get('overview511')
     if not o: st.info('左の「市場・全セクターを確認」を押してください。'); return
     if (market,years)!=(o['market'],o['years']): st.warning('設定変更後は再実行してください。以下は前回の結果です。')
     st.caption(f'{o["market"]} ｜ 日足基準日 {o["asof"].date()} ｜ 市場・全セクター処理 {o["seconds"]:.2f}秒（描画除く）')
@@ -528,11 +619,19 @@ def app():
         t=sec[sec.区分.eq(g)]
         with st.expander(g+f'（{len(t)}業種）',expanded=g in [GROUP2,GROUP1]):
             if t.empty: st.write('該当なし'); continue
-            compact=t.reindex(columns=['名称','ステージ','特徴','日足状況','対市場RS20%']).copy()
+            compact=t.reindex(columns=['名称','ステージ','特徴','日足状況','市場線_RS状況','対市場RS20%']).copy()
             st.dataframe(compact,hide_index=True,use_container_width=True)
             if st.checkbox('RS・売買圧力・判定根拠を表示',key='extra5_'+g):
-                st.dataframe(t.reindex(columns=show+['判定理由','次の確認']),hide_index=True,use_container_width=True)
-    st.download_button('市場・全セクター相談ZIP（個別探索不要）',report_zip(o),f'stage500_market_{o["market"]}_{o["asof"].date()}.zip',on_click='ignore')
+                st.dataframe(t.reindex(columns=show+['市場線_'+k for k in RS_EXPORT]+['判定理由','次の確認']),hide_index=True,use_container_width=True)
+    st.subheader('RS20がRS50を上抜け・押し目の研究候補')
+    st.caption('A・Bの週足判定を先に確認。RS線は株価/市場の比率の移動平均。RS20騰落率とは別。')
+    cols=['名称','ステージ','市場線_RS状況','市場線_GC状態','市場線_有効GC日','市場線_GC経過日','市場線_RS平均線差','市場線_RS20乖離','市場線_RS20最終反発日','市場線_RS20反発回数90日','市場線_直近反発間隔','市場線_前回反発間隔','市場線_規則的反発候補','市場線_反発区間最大乖離']
+    for group in (GROUP2,GROUP1):
+        part=eligible_now[eligible_now.区分.eq(group)]
+        recent=part[part['市場線_有効GC日'].notna()&part['市場線_GC経過日'].between(0,RS_GC_RECENT)&part['市場線_RS20乖離'].gt(0)]
+        st.write('**'+group+'・直近GC後RS20上：** '+('、'.join(recent.名称) if len(recent) else '該当なし'))
+    st.dataframe(eligible_now.reindex(columns=cols),hide_index=True,use_container_width=True)
+    st.download_button('市場・全セクター相談ZIP（個別探索不要）',report_zip(o),f'stage511_market_{o["market"]}_{o["asof"].date()}.zip',on_click='ignore')
     with st.expander('相談文をコピー（市場・全セクター）'): st.code(summary_text(o),language=None)
     st.header('③ セクターの特徴を詳しく確認')
     eligible=sec[sec.区分.isin([GROUP2,GROUP1])&sec.銘柄.isin(o['info'])]
@@ -547,7 +646,24 @@ def app():
         fig=go.Figure(); fig.add_trace(go.Candlestick(x=d.index,open=d.Open,high=d.High,low=d.Low,close=d.Close,name='株価',increasing_line_color='#c62828',decreasing_line_color='#16835a'))
         for label,s,color in lines: fig.add_trace(go.Scatter(x=s.index,y=s,mode='lines',name=label,line=dict(color=color,width=1.7)))
         fig.update_layout(template='plotly_white',title=title,height=420,xaxis_rangeslider_visible=False,margin=dict(l=10,r=10,t=45,b=10),legend=dict(orientation='h',y=1.02)); st.plotly_chart(fig,use_container_width=True)
+    def rs_chart(x,label):
+        prefix=label+'線_'; y=x.tail(150); raw=y[prefix+'RSライン']; valid=raw.dropna()
+        if valid.empty: st.info('RSラインのデータ不足'); return
+        scale=100/valid.iloc[0]; fig=go.Figure()
+        for k,n,c in [('RSライン','RSライン','#16835a'),('RS20平均','RS20（20日線）','#2672bb'),('RS50平均','RS50（50日線）','#cc8a17')]:
+            fig.add_trace(go.Scatter(x=y.index,y=y[prefix+k]*scale,mode='lines',name=n,line=dict(color=c,width=2)))
+        for k,n,c,symbol in [('GCイベント','RS20がRS50を上抜け','#8e44ad','diamond'),('DCイベント','RS20がRS50を下抜け','#c62828','x'),('GC後上側確認イベント','GC後RS20上側確認','#2672bb','circle'),('RS20接触イベント','RS20接触','#cc8a17','circle-open'),('RS20反発イベント','RS20反発','#16835a','triangle-up')]:
+            mask=y[prefix+k].eq(True); marker_y=y[prefix+'RS20平均'] if k in ('GCイベント','DCイベント') else raw; fig.add_trace(go.Scatter(x=y.index[mask],y=marker_y[mask]*scale,mode='markers',name=n,marker=dict(color=c,size=9,symbol=symbol)))
+        fig.update_layout(template='plotly_white',height=390,title=label+'に対するRSライン（表示区間の初値100）',legend=dict(orientation='h'),margin=dict(l=10,r=10,t=45,b=10),yaxis_title='相対価格指数'); st.plotly_chart(fig,use_container_width=True)
+        z=x.iloc[-1]; a,b,c=st.columns(3); a.metric('RS20乖離',f(z[prefix+'RS20乖離'],'%')); b.metric('RS50乖離',f(z[prefix+'RS50乖離'],'%')); c.metric('反発回数（90日）',f(z[prefix+'RS20反発回数90日'],n=0))
+        st.write('**RS状況：** '+str(z[prefix+'RS状況'])+' ／ '+str(z[prefix+'GC状態']))
+        st.write('有効GC日：'+(str(z[prefix+'有効GC日'])[:10] if pd.notna(z[prefix+'有効GC日']) else 'なし')+' ／ GC経過：'+f(z[prefix+'GC経過日'],'営業日',0)+' ／ RS20上側確認：'+(str(z[prefix+'GC後RS20上側確認日'])[:10] if pd.notna(z[prefix+'GC後RS20上側確認日']) else 'なし'))
+        st.caption('RS20とRS50の差：'+f(z[prefix+'RS平均線差'],'%')+' ／ 最終DC：'+(str(z[prefix+'DC最終日'])[:10] if pd.notna(z[prefix+'DC最終日']) else 'なし'))
+        st.write('直近の反発間隔：'+f(z[prefix+'直近反発間隔'],'営業日',0)+' ／ 前回：'+f(z[prefix+'前回反発間隔'],'営業日',0)+' ／ 規則的反発候補：'+('あり' if z[prefix+'規則的反発候補'] else '未確認'))
+        st.caption('RS20の上側0〜1%、上方乖離3%超、反発間隔5〜30日を暫定目安。直近3反発から現在までの最大乖離も3%以下で反復候補。RSの反発は株価の上昇・購入条件を保証しません。')
     chart(w.tail(80),[('30週線',sh.MA30.tail(80),'#cc8a17')],'週足：ステージの判断根拠')
+    rs_chart(x,'市場')
+    st.write('価格反発・RS反発・売買圧力の同日確認：'+str(row.get('市場線_価格反発同日確認','不明')))
     with st.expander('日足・RS・判定数値'):
         chart(x.tail(100),[(f'{n}日線',x[f'MA{n}'].tail(100),color) for n,color in [(10,'#8e44ad'),(20,'#2672bb'),(50,'#cc8a17'),(200,'#222222')]],'日足：押し目の位置')
         st.line_chart(x[['市場RS20','市場RS60']].tail(100)); st.dataframe(row.to_frame('値').astype(str),use_container_width=True)
@@ -560,9 +676,9 @@ def app():
     if st.button('選択ETFの内部・個別株を分析',type='primary'):
         try:
             with st.spinner('構成一覧・個別株を取得し分析中'): r=scan_members(o,etf,limit,force,upload.getvalue() if upload else None)
-            st.session_state['members5']=r
+            st.session_state['members511']=r
         except Exception as e: st.error('内部分析失敗。市場結果は維持します。 '+str(e))
-    r=st.session_state.get('members5')
+    r=st.session_state.get('members511')
     if not r or r['etf']!=etf: return
     if limit!=r['breadth']['要求数'] and limit<r['breadth']['候補総数']: st.caption('銘柄数変更は再実行後に反映。')
     br=r['breadth']; tab=r['tab']; st.caption(f'内部分析 {r["seconds"]:.2f}秒 ｜ {br["成功数"]}/{br["要求数"]}銘柄成功 ｜ 候補総数 {br["候補総数"]}')
@@ -574,9 +690,13 @@ def app():
     with st.expander('ETF内部の集計・保有一覧'): st.dataframe(pd.DataFrame([br]),hide_index=True); st.dataframe(r['m']['members'],hide_index=True)
     st.header('⑤ 個別株の確認')
     group=st.radio('対象',['第2ステージ','移行監視','両方','全候補（参考）'],index=2,horizontal=True); q=tab[tab.区分.eq(GROUP2)] if group=='第2ステージ' else tab[tab.区分.eq(GROUP1)] if group=='移行監視' else tab[tab.区分.isin([GROUP2,GROUP1])] if group=='両方' else tab
-    sort=st.radio('ランキング',['強さ','改善','保有比率','押し目接近','反発確認','概算寄与'],horizontal=True)
+    sort=st.radio('ランキング',['強さ','改善','保有比率','押し目接近','反発確認','RS20/50 GC','RS20押し目','RS20反発','RS20反復','概算寄与'],horizontal=True)
     if sort=='押し目接近':
         q=q[q.区分.eq(GROUP2)&q.個別強さ.eq('成立')&q.日足警戒.eq('なし（限定条件）')&q.日足状況.isin(['支持線接近','支持線接触','押し目形成・反発待ち'])].copy(); ds=q[['10日距離ATR','20日距離ATR','50日距離ATR']]; q['距離参考ATR']=ds.where(ds.ge(-.5)).abs().min(axis=1); q=q[q['距離参考ATR'].notna()].sort_values('距離参考ATR')
+    elif sort=='RS20/50 GC': q=q[q.区分.isin([GROUP2,GROUP1])&q['業種線_有効GC日'].notna()&q['業種線_GC経過日'].between(0,RS_GC_RECENT)&q['業種線_RS20乖離'].gt(0)&q['業種線_RS20乖離'].le(RS_EXTEND)].sort_values('業種線_有効GC日',ascending=False)
+    elif sort=='RS20押し目': q=q[q.区分.eq(GROUP2)&q['業種線_RS状況'].isin(['RS20接近・反発待ち','RS20付近・監視'])&q.日足警戒.eq('なし（限定条件）')].sort_values('業種線_RS20乖離',key=lambda x:x.abs())
+    elif sort=='RS20反発': q=q[q.区分.eq(GROUP2)&q['業種線_RS20反発イベント'].eq(True)&q.日足警戒.eq('なし（限定条件）')].sort_values('対業種RS20%',ascending=False)
+    elif sort=='RS20反復': q=q[q.区分.eq(GROUP2)&q['業種線_規則的反発候補'].eq(True)&q.日足警戒.eq('なし（限定条件）')].sort_values('対業種RS20%',ascending=False)
     elif sort=='反発確認': q=q[q.区分.eq(GROUP2)&q.反発圧力確認.eq('成立')&q.日足警戒.eq('なし（限定条件）')].sort_values('対業種RS20%',ascending=False)
     else: q=q.sort_values({'強さ':'対業種RS20%','改善':'業種RS改善pt','保有比率':'一覧記載比率%','概算寄与':'概算寄与pt'}[sort],ascending=False)
     st.caption('順位は分析した銘柄内の参考。第2ステージの確定・移行監視は区別します。')
@@ -585,6 +705,7 @@ def app():
         q=q[q[k].notna()]
         if q.empty: st.warning('比率・寄与の計算に必要な情報が未取得または基準日不適合です。')
     columns=['銘柄','名称','ステージ','日足状況','個別強さ','対業種RS20%','対業種RS60%','業種RS改善pt','一覧記載比率%','売買圧力4','日足警戒','次の確認']
+    columns[4:4]=['業種線_RS状況','業種線_GC状態','業種線_有効GC日','業種線_GC経過日','業種線_RS20乖離','業種線_直近反発間隔','業種線_規則的反発候補','業種線_価格反発同日確認']
     if sort=='押し目接近': columns.insert(4,'距離参考ATR')
     if sort=='概算寄与': columns.insert(4,'概算寄与pt')
     st.dataframe(q.reindex(columns=columns),hide_index=True,use_container_width=True)
@@ -594,10 +715,13 @@ def app():
         z=q.set_index('銘柄').loc[detail]; dx,dw,dh=r['info'][detail]
         st.subheader(f'{z.名称} ｜ {z.ステージ}'); st.write(z.判定理由+'。'+z.次の確認); st.write(f'日足：{z.日足状況} ／ 個別強さ：{z.個別強さ} ／ 売買圧力：{f(z["売買圧力4"],n=0)}/4')
         st.caption(f'前週：{z.前週ステージ} ／ 前日：{z.前日日足状況} ／ 最終価格反発：{str(z.反発日)[:10]} ／ {z.価格品質}')
+        rs_chart(dx,'業種')
+        st.write('価格反発・RS反発・売買圧力の同日確認：'+str(z.get('業種線_価格反発同日確認','不明')))
+        with st.expander('対市場RSラインも確認'): rs_chart(dx,'市場')
         with st.expander('個別株チャート・詳細値'):
             chart(dw.tail(80),[('30週線',dh.MA30.tail(80),'#cc8a17')],'個別週足'); chart(dx.tail(100),[(f'{n}日線',dx[f'MA{n}'].tail(100),color) for n,color in [(10,'#8e44ad'),(20,'#2672bb'),(50,'#cc8a17'),(200,'#222222')]],'個別日足'); st.dataframe(z.to_frame('値').astype(str))
     else: st.info('条件に合う銘柄なし。無理に候補を表示しません。')
-    st.download_button('市場＋セクター＋個別株の相談ZIP',report_zip(o,r,detail),f'stage500_{etf}_{o["asof"].date()}.zip',on_click='ignore')
+    st.download_button('市場＋セクター＋個別株の相談ZIP',report_zip(o,r,detail),f'stage511_{etf}_{o["asof"].date()}.zip',on_click='ignore')
     with st.expander('相談文をコピー'): st.code(summary_text(o,r),language=None)
 
 if __name__=='__main__': app()
