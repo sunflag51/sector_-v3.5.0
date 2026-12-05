@@ -1,4 +1,4 @@
-"""v6.1.0 Stage 2 condition research."""
+"""v6.2.0 Stage 2 phase and volume diagnostics."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='6.1.0'
+VERSION='6.2.0'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -654,6 +654,87 @@ def stats610(z):
     return {'件数':n,'銘柄数':z.銘柄.nunique(),'プラス割合%':100*p.gt(0).mean() if n else np.nan,'平均純騰落%':p.mean(),'中央値%':p.median(),'平均市場差pt':z['市場差pt'].mean(),'平均最大逆行%':z['最大逆行%'].mean(),'最悪純騰落%':p.min(),'損失平均%':loss.mean(),'損切りあり平均%':stop.mean(),'損切りありプラス割合%':100*stop.gt(0).mean() if n else np.nan,'損切り発動割合%':100*z['損切り発動'].mean() if n else np.nan,'損切り効果pt':z['損切り差pt'].mean(),'損切りあり最悪%':stop.min(),'注意':'検証なし' if not n else '少数例' if n<30 or z.銘柄.nunique()<10 else '参考値（独立標本ではない）'}
 
 
+# Display-only diagnostics. No change to the v6.1.0 trading or research masks.
+PHASES=['第2ステージ初動','上昇道中','押し目','上昇し過ぎの警戒','下降への転換研究','第2ステージ移行監視','第2ステージ・条件不足','その他・対象外','判定保留']
+AUX_COLS=['OBV20日変化%','OBV5日変化%','CMF20','CMF20_5日差','CMFプラス日数20','MFI14','MFI14_5日差','A/D20日変化%','A/D5日変化%']
+
+def volume_diagnostics(x):
+    c,h,l,v=(pd.to_numeric(x[k],errors='coerce') for k in ['Close','High','Low','Volume'])
+    valid=c.gt(0)&h.ge(l)&c.between(l,h)&v.ge(0)&np.isfinite(c)&np.isfinite(h)&np.isfinite(l)&np.isfinite(v)
+    v=v.where(valid); c=c.where(valid); h=h.where(valid); l=l.where(valid)
+    ob=np.sign(c.diff())*v
+    multiplier=((2*c-h-l)/(h-l).replace(0,np.nan)).where(h.ne(l),0).where(valid)
+    ad=multiplier*v; tp=(h+l+c)/3; flow=tp*v; change=tp.diff()
+    pos=flow.where(change.gt(0),0).where(change.notna()&valid); neg=flow.where(change.lt(0),0).where(change.notna()&valid)
+    pp=pos.rolling(14).sum(); nn=neg.rolling(14).sum(); total=pp+nn
+    z=pd.DataFrame(index=x.index); z['OBV']=ob.cumsum(); z['A/D']=ad.cumsum()
+    for n in [5,20]:
+        den=v.rolling(n).sum().replace(0,np.nan)
+        z[f'OBV{n}日変化%']=ob.rolling(n).sum()/den*100
+        z[f'A/D{n}日変化%']=ad.rolling(n).sum()/den*100
+    z['CMF20']=ad.rolling(20).sum()/v.rolling(20).sum().replace(0,np.nan)
+    z['CMF20_5日差']=z.CMF20-z.CMF20.shift(5)
+    z['CMFプラス日数20']=z.CMF20.gt(0).astype(float).where(z.CMF20.notna()).rolling(20).sum()
+    z['MFI14']=100*pp/total.replace(0,np.nan); z['MFI14_5日差']=z.MFI14-z.MFI14.shift(5)
+    return z
+
+def classify_phase(r):
+    g=r.get('週足区分'); f=r.get('現在の特徴'); stage=r.get('ステージ','')
+    if g==UNKNOWN or f=='判定不足': return PHASES[8],'週足または日足データ不足'
+    if r.get('警戒')=='あり' or stage in ('ステージ3失速候補','ステージ4下降候補'):
+        return PHASES[4],'週足失速・下降または日足支持線警戒'
+    if g==GROUP1:return PHASES[5],'週足の突破・上昇定着待ち'
+    if g!=GROUP2:return PHASES[7],'第2ステージ条件外'
+    if f=='上方乖離':return PHASES[3],'20日線から3ATR超の上方乖離'
+    if not all(num(r.get(k))>0 for k in ['対市場63日RS%','対市場126日RS%','対業種63日RS%','株価63日%']):return PHASES[6],'中期RSまたは株価上昇条件不足'
+    if f in (PULL,'押し目監視'):return PHASES[2],'支持線接触・反発確認または監視'
+    if f in (INITIAL,'初動監視'):return PHASES[0],'第2ステージ初期・突破後の監視'
+    if f in (CONT,'上昇継続監視'):return PHASES[1],'第2ステージ継続・日足上昇条件成立'
+    return PHASES[6],str(f)
+
+def phase_table(tab):
+    z=tab.copy(); labels=[classify_phase(r) for _,r in z.iterrows()]; z['上昇段階']=[a for a,b in labels]; z['分類理由']=[b for a,b in labels]
+    return z
+
+def add_diagnostics(r):
+    tab=phase_table(r['tab']); latest={}; aux={}
+    for key,(x,w,sh) in r['info'].items():
+        d=volume_diagnostics(x); aux[key]=d; latest[key]=d.iloc[-1]
+    for col in AUX_COLS:tab[col]=[latest[(a,b)].get(col,np.nan) for a,b in zip(tab.ETF,tab.銘柄)]
+    r['tab']=tab; r['aux']=aux
+    return r
+
+def phase_rank(tab,phase):
+    z=tab if phase=='全分類' else tab[tab.上昇段階.eq(phase)]
+    z=z.sort_values(['対市場63日RS%','対市場126日RS%','銘柄','ETF'],ascending=[False,False,True,True],na_position='last').copy()
+    z.insert(0,'順位',np.arange(1,len(z)+1)); return z
+
+def aux_history(r):
+    frames=[]
+    for (etf,t),d in r['aux'].items():
+        x=r['info'][(etf,t)][0]; z=x[['Open','High','Low','Close','Volume','MA20','MA50','MA200','市場63','市場126','業種63','週ステージ','形状']].join(d).tail(252).copy()
+        z.insert(0,'日付',z.index.strftime('%Y-%m-%d')); z.insert(0,'銘柄',t); z.insert(0,'ETF',etf); frames.append(z)
+    return pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
+
+def aux_figure(x,d,title,days):
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    z=x.tail(days); a=d.reindex(z.index)
+    fig=make_subplots(rows=6,cols=1,shared_xaxes=True,row_heights=[.30,.14,.14,.14,.14,.14],vertical_spacing=.035,subplot_titles=['株価・20日線・50日線','対市場・対セクターRS（期間初＝100）','OBV（期間初を0、百万株）','CMF20','MFI14','A/D（期間初を0、百万株）'])
+    fig.add_trace(go.Candlestick(x=z.index,open=z.Open,high=z.High,low=z.Low,close=z.Close,name='株価',increasing_line_color='#c62828',decreasing_line_color='#16835a'),row=1,col=1)
+    for n,color in [(20,'#2672bb'),(50,'#d28a15')]:fig.add_trace(go.Scatter(x=z.index,y=z[f'MA{n}'],name=f'{n}日線',line=dict(color=color,width=1.5)),row=1,col=1)
+    for k,color in [('市場','#2672bb'),('業種','#16835a')]:
+        rs=z[k+'RS']; good=rs.dropna(); vals=rs/good.iloc[0]*100 if len(good) else rs
+        fig.add_trace(go.Scatter(x=z.index,y=vals,name='対'+k+'RS',line=dict(color=color)),row=2,col=1)
+    fig.add_hline(y=100,line_dash='dot',row=2,col=1)
+    for key,row,color in [('OBV',3,'#16835a'),('CMF20',4,'#16835a'),('MFI14',5,'#d28a15'),('A/D',6,'#16835a')]:
+        v=a[key]; good=v.dropna(); v=(v-good.iloc[0])/1e6 if key in ['OBV','A/D'] and len(good) else v
+        fig.add_trace(go.Scatter(x=a.index,y=v,name=key,line=dict(color=color,width=1.8),connectgaps=False),row=row,col=1)
+    fig.add_hline(y=0,line_dash='dot',row=4,col=1); fig.add_hline(y=50,line_dash='dot',row=5,col=1)
+    for v in (20,80):fig.add_hline(y=v,line_dash='dash',line_color='#999999',row=5,col=1)
+    fig.update_yaxes(range=[0,100],row=5,col=1); fig.update_layout(title=title+'｜補助指標',template='plotly_white',height=1000,margin=dict(l=10,r=10,t=65,b=30),legend=dict(orientation='h',y=-.06),hovermode='x unified'); fig.update_xaxes(rangeslider_visible=False)
+    return fig
+
 def rank_rows(tab,mode):
     z=tab.copy()
     if mode in SIGNALS: z=z[z.候補.eq(mode)]
@@ -669,7 +750,12 @@ def report(o,r=None,study=None):
         def csv(name,d): z.writestr(name,d.to_csv(index=False).encode('utf-8-sig'))
         csv('市場.csv',pd.DataFrame([o['market_row']])); csv('全セクター.csv',o['sectors']); csv('市場取得エラー.csv',o['errors']); csv('市場取得方式.csv',o['log'])
         if r is not None:
-            csv('個別全銘柄.csv',r['tab']); csv('ETF内部.csv',r['counts']); csv('取得エラー.csv',r['errors']); csv('分析失敗.csv',r['failures']); csv('取得方式.csv',r['log'])
+            csv('個別全銘柄.csv',r['tab']);
+            if 'aux' in r:
+                csv('上昇段階別集計.csv',r['tab'].groupby('上昇段階').銘柄.agg(分析件数='size',銘柄数='nunique').reindex(PHASES,fill_value=0).reset_index()); csv('補助指標日足252日.csv',aux_history(r))
+                for phase in PHASES:csv('上昇段階/'+phase.replace('・','_')+'.csv',phase_rank(r['tab'],phase))
+                z.writestr('補助指標定義.txt','OBV/A-Dの5・20日変化%は同期間の増減合計÷出来高合計×100（累積値の騰落率ではない）。CMF20はA/Dの20日増減÷20日出来高。MFI14は典型価格×出来高による14日比率。欠損は不明。累積値は有効日の合計、グラフは表示開始を0とする。実資金流入額ではない。分類・補助指標は研究用、既存候補・過去研究条件に不使用。日足は最新252営業日のみ。')
+            csv('ETF内部.csv',r['counts']); csv('取得エラー.csv',r['errors']); csv('分析失敗.csv',r['failures']); csv('取得方式.csv',r['log'])
             for s in [*SIGNALS,'市場・業種条件待ち','第2ステージ監視','移行監視','警戒・対象外']: csv('ランキング/'+s+'.csv',rank_rows(r['tab'],s))
             for t,m in r['members'].items():
                 csv('構成一覧/'+t+'.csv',m['members']);
@@ -685,7 +771,7 @@ STOCK_COLS=['順位','銘柄','名称','セクター','ステージ','現在の�
 def display(st,df,cols=None):
     a=df.copy() if cols is None else df.reindex(columns=cols).copy()
     for c in a:
-        if pd.api.types.is_numeric_dtype(a[c]): a[c]=a[c].round(2)
+        if pd.api.types.is_numeric_dtype(a[c]): a[c]=a[c].round(4 if c in ['CMF20','CMF20_5日差'] else 2)
         else: a[c]=a[c].map(lambda v:'不明' if pd.isna(v) or str(v) in ('','NaT','nan','None') else '成立' if v is True else '未成立' if v is False else f'{float(v):.2f}' if isinstance(v,(float,np.floating)) else str(v))
     st.dataframe(a,hide_index=True,use_container_width=True)
 
@@ -714,7 +800,7 @@ def app():
     import streamlit as st
     st.set_page_config(page_title='第2ステージ 核心研究',layout='wide')
     st.title('第2ステージ 核心研究 v'+VERSION)
-    st.caption('市場 → セクター → 個別株 → 3つの形 → 過去検証。購入指示ではありません。')
+    st.caption('市場 → セクター → 上昇段階別ランキング → 補助指標 → 過去検証。購入指示ではありません。')
     with st.sidebar:
         market=st.radio('市場',['日本株','米国株']); years=st.radio('取得期間',[3,6],format_func=lambda y:f'{y}年（'+('日常探索' if y==3 else '過去研究')+'）'); force=st.checkbox('価格を強制再取得',False)
         st.caption('条件の数値は固定した研究用仮説。設定を増やさず、過去研究で確認します。')
@@ -738,13 +824,13 @@ def app():
     with st.expander('市場・セクターの実チャート'):
         t=st.selectbox('表示するETF',list(o['info']),format_func=lambda t:t+' '+(US if market=='米国株' else JP).get(t,'市場'))
         charts(st,*o['info'][t],t)
-    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage610_market_{market}_{o["asof"].date()}.zip')
+    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage620_market_{market}_{o["asof"].date()}.zip')
     st.subheader('3. 個別銘柄をまとめて確認')
     eligible=sec.loc[sec.週足区分.isin([GROUP2,GROUP1]),'銘柄'].tolist(); names=sec.set_index('銘柄').名称.to_dict()
-    research_all=st.checkbox('過去研究：現在の対象外セクターも含める',value=years==6)
+    research_all=st.checkbox('全セクター探索：現在の対象外セクターも含める',value=True)
     available=[t for t in sec.銘柄 if t in o['info']] if research_all else eligible
     if not available:st.info('対象セクターなし。過去研究の場合は全セクターを選択できます。');return
-    st.caption('全セクター研究は過去に成立した条件を調べるため。現在の候補条件は変えません。')
+    st.caption('下降転換銘柄も確認する場合は全セクター探索をONにしてください。現在の厳格候補条件は変えません。')
     picks=st.multiselect('分析するセクター',available,default=available if research_all else (strong or eligible),format_func=lambda t:t+' '+names[t],key='sectors_all' if research_all else 'sectors_live'); limit=st.selectbox('各セクターの銘柄数',[10,20,40,80],index=1)
     st.caption('公式保有一覧の上位を優先。日本株で取得できない場合はJPX業種分類の代表銘柄（ETF保有ではない）。最大800件。')
     if st.button('② 個別株を一括探索',disabled=not picks or len(picks)*limit>800,type='primary'):
@@ -754,19 +840,43 @@ def app():
         except Exception as e:st.error(str(e))
     r=st.session_state.get('r')
     if r is None:return
+    if 'aux' not in r:
+        with st.spinner('上昇段階・補助指標を計算中'):add_diagnostics(r)
+        st.session_state.pop('research_zip',None)
     tab=r['tab']; st.caption(f'実行済み範囲：{", ".join(r["counts"].ETF)}｜取得 {r["prices"]}/{r["requested"]}銘柄｜計算 {len(tab)}件｜{r["seconds"]:.1f}秒。設定を変えたら再実行してください。')
     with st.expander('ETF内部・取得状況'):
         display(st,r['counts']); display(st,r['failures']); display(st,r['errors'])
-    st.subheader('4. 本日の候補と監視銘柄'); st.caption('順位は対市場63日RS、次いで126日RS。条件成立が先で、順位は購入順ではありません。')
-    for col,s in zip(st.columns(3),SIGNALS): col.metric(s,int(tab.候補.eq(s).sum()))
-    mode=st.radio('表示する分類',MODES,index=4 if tab.候補.eq('').all() else 0)
-    q=rank_rows(tab,mode); st.write(f'{len(q)}件'); display(st,q,STOCK_COLS)
-    if q.empty:st.info('該当なし。条件を満たさない銘柄は候補にしません。')
+    st.subheader('4. 上昇段階別ランキング')
+    st.caption('市場条件が未成立でも監視銘柄を表示します。分類は購入推奨ではありません。優先順：判定不足→下降警戒→移行・対象外→上方乖離→中期RS不足→押し目→初動→道中。各分類内は対市場63日RS順。')
+    counts=tab.groupby('上昇段階').銘柄.agg(分析件数='size',銘柄数='nunique').reindex(PHASES,fill_value=0).reset_index()
+    display(st,counts)
+    phase=st.selectbox('上昇段階を選ぶ',['全分類']+PHASES,index=1,key='phase620')
+    if phase=='全分類':
+        for p in PHASES:
+            v=phase_rank(tab,p); st.markdown(f'**{p}：{len(v)}件**'); display(st,v,['順位','銘柄','名称','セクター','現在の特徴','対市場63日RS%','CMF20','MFI14'])
+    q=phase_rank(tab,phase); st.write(f'{phase}：{len(q)}件（所属セクター別）')
+    display(st,q,['順位','銘柄','名称','セクター','上昇段階','現在の特徴','対市場63日RS%','対業種63日RS%','市場条件','業種条件'])
+    st.markdown('**補助指標一覧（判定日の値）**')
+    st.caption('OBV・A/Dの変化%＝期間中の増減合計÷期間の出来高合計×100。累積指標自体の騰落率ではありません。CMFは0、MFIは50を参考基準とし、数値を必須条件にはしません。')
+    display(st,q,['順位','銘柄','セクター',*AUX_COLS])
+    if q.empty:st.info('この分類には該当銘柄がありません。')
     else:
         keys=list(zip(q.ETF,q.銘柄)); names2={(a,b):n for a,b,n in zip(q.ETF,q.銘柄,q.名称)}
-        chosen=st.selectbox('詳しく確認する銘柄',keys,format_func=lambda k:k[1]+' '+str(names2[k])+' / '+k[0]); detail=q[(q.ETF==chosen[0])&(q.銘柄==chosen[1])].iloc[0]; st.write(f'{detail["ステージ"]}｜{detail["現在の特徴"]}｜市場条件 {detail["市場条件"]}｜業種条件 {detail["業種条件"]}')
-        charts(st,*r['info'][chosen],chosen[1]);
+        chosen=st.selectbox('詳しく確認する銘柄',keys,format_func=lambda k:k[1]+' '+str(names2[k])+' / '+k[0],key='phase_detail620')
+        detail=q[(q.ETF==chosen[0])&(q.銘柄==chosen[1])].iloc[0]; st.write(f'{detail["上昇段階"]}｜{detail["分類理由"]}｜{detail["ステージ"]}｜市場条件 {detail["市場条件"]}｜業種条件 {detail["業種条件"]}')
+        days=st.selectbox('グラフ期間（営業日）',[60,120,252],index=1,key='auxdays620')
+        st.plotly_chart(aux_figure(r['info'][chosen][0],r['aux'][chosen],chosen[1],days),use_container_width=True,key='auxdetail620')
+        st.caption('赤＝陽線、緑＝陰線。欠損日は線の切れ目。OBV・A/Dは有効データの累積、表示期間の最初の有効値を0に換算。実際の資金流入額ではありません。')
+        with st.expander('従来の週足・日足・出来高グラフ'):charts(st,*r['info'][chosen],chosen[1],days)
         with st.expander('数値とデータ品質'):display(st,pd.DataFrame({'項目':detail.index,'値':detail.values}))
+        if st.checkbox('同じ分類の複数銘柄グラフを表示',key='gallery620'):
+            page_size=st.selectbox('1ページの銘柄数',[2,4,8],key='pagesize620'); pages=max(1,(len(keys)+page_size-1)//page_size)
+            page=st.selectbox('ページ',list(range(1,pages+1)),key='page620'); cols=st.columns(2) if st.checkbox('PC向け2列表示',key='twocol620') else [st]
+            for i,key in enumerate(keys[(page-1)*page_size:page*page_size]):
+                cols[i%len(cols)].plotly_chart(aux_figure(r['info'][key][0],r['aux'][key],key[1]+' / '+key[0],days),use_container_width=True,key=f'gallery620_{i}')
+    with st.expander('旧版の厳格な購入候補・監視ランキング（条件は変更なし）'):
+        for col,sig in zip(st.columns(3),SIGNALS):col.metric(sig,int(tab.候補.eq(sig).sum()))
+        mode=st.radio('旧版の分類',MODES,index=4 if tab.候補.eq('').all() else 0,key='oldmode620'); display(st,rank_rows(tab,mode),STOCK_COLS)
     st.subheader('5. 過去研究（条件の有効性を比較）')
     st.caption('現在の構成銘柄による参考研究。上場廃止・過去構成変更・資金配分は未対応。条件を最適化せず、決めた比較を一括実行します。')
     cost=st.number_input('片道取引コスト（bp、10bp＝0.1%）',0,100,10)
@@ -813,6 +923,6 @@ def app():
         st.warning('研究結果から自動で条件を変更しません。少数例、前後半の違い、銘柄の偏りを確認してください。')
     if 'research_zip' not in st.session_state:
         st.session_state.research_zip=report(o,r,study)
-    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage610_{market}_{o["asof"].date()}.zip')
+    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage620_{market}_{o["asof"].date()}.zip')
 
 if __name__=='__main__':app()
