@@ -1,4 +1,4 @@
-"""Stage 2 Research v4.0.1. New implementation; research, not trade instructions."""
+"""Stage 2 Research v4.0.2. New implementation; research, not trade instructions."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='4.0.1'
+VERSION='4.0.2'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -16,7 +16,7 @@ PRE=['1底値形成候補','1→2移行監視','1→2突破待ち','2上昇形�
 GE_START=pd.Timestamp('2024-04-02')
 CACHE=Path('.stage4_cache')
 
-def ret(s,n): return s/s.shift(n)-1
+def ret(s,n): return (s/s.shift(n)-1).where(s.notna().rolling(n+1).sum().eq(n+1))
 
 def num(v):
     try: return float(v) if np.isfinite(float(v)) else np.nan
@@ -41,12 +41,44 @@ def aligned(x,sessions):
     if x.empty: return x.reindex(sessions)
     return x.reindex(sessions[sessions>=x.index.min()])
 
+SPLITS={'1306.T':10.,'1629.T':500.}
+SPLIT_SOURCE='https://nextfunds.jp/news/2026/pd_260330a.html'
+
+def split_candidate(d,t):
+    # Only issuer-confirmed split, only the two possible adjustment dates.
+    # Scale OHLC as a block; never guess a volume multiplier.
+    z=d.copy(); factor=SPLITS.get(t); notes=[]
+    if factor is None or len(z)<2: return z,''
+    dates=pd.to_datetime(['2026-03-30','2026-04-01'])
+    for day in reversed(dates):
+        if day not in z.index: continue
+        i=z.index.get_loc(day)
+        if i==0: continue
+        prev=z.iloc[i-1]; cur=z.iloc[i]
+        ratios=cur[COLS[:4]]/prev[COLS[:4]]
+        if not np.isfinite(ratios).all(): continue
+        for f in (factor,1/factor):
+            if ((ratios/f-1).abs()<=.10).all() and (abs(np.log(float(ratios.Close)))>np.log(1.4)):
+                z.loc[z.index<day,COLS[:4]]*=f
+                # Historical volume convention may differ; pressure/volume confidence withheld.
+                z.loc[z.index<day,'Volume']=np.nan
+                notes.append(f'{day.date()} OHLC倍率 {f:g}・過去出来高保留')
+                break
+    if notes:
+        around=z.loc['2026-03-25':'2026-04-07','Close'].pct_change(fill_method=None).dropna()
+        if ((around> .4)|(around<1/1.4-1)).any(): return d,'分割候補補正後も急変・隔離'
+    return z,'公式分割比率整合の暫定補正（独立価格未照合）: '+' / '.join(notes) if notes else ''
+
 def quality(d):
     jump=d.Close.pct_change(fill_method=None); bad=jump[(jump>.4)|(jump<1/1.4-1)]
     # Unverified large discontinuity: don't use earlier history until reviewed.
     z=d.copy(); last=bad.index[-1] if len(bad) else None
     if last is not None: z.loc[z.index<last,COLS]=np.nan
     return z,','.join(str(x.date()) for x in bad.index[-5:])
+
+def checked_quality(d,t):
+    z,note=split_candidate(d,t); z,jump=quality(z)
+    return z,jump,note or ('急変隔離' if jump else '急変なし')
 
 def weekly(d,schedule,asof):
     # Calendar, rather than Friday labels, determines the true last session.
@@ -159,13 +191,15 @@ def pivots(d,k=3):
 def wave(d,p=None,window=80):
     p=pivots(d.tail(window+6)) if p is None else p
     p=p[(p.転換日>=d.index[max(0,len(d)-window)])&(p.確定日<=d.index[-1])]
-    hs=p[p.種類=='H'].tail(3); ls=p[p.種類=='L'].tail(3); c=num(d.Close.iloc[-1]); ans={'波形':'不明','チャネル位置':np.nan,'チャネル下限':np.nan,'チャネル上限':np.nan,'W字':'なし','W底1':np.nan,'W底2':np.nan,'Wネック':np.nan,'W底1日':pd.NaT,'W底2日':pd.NaT,'W確定日':pd.NaT}
+    hs=p[p.種類=='H'].tail(3); ls=p[p.種類=='L'].tail(3); c=num(d.Close.iloc[-1]); ans={'波形':'不明','チャネル位置':np.nan,'チャネル下限':np.nan,'チャネル上限':np.nan,'W字':'なし','W底1':np.nan,'W底2':np.nan,'Wネック':np.nan,'W底1日':pd.NaT,'W底2日':pd.NaT,'W確定日':pd.NaT,'チャネル幅ATR':np.nan,'チャネル経過':np.nan,'チャネル有効':False,'有効チャネル位置':np.nan}
     if len(hs)>=2 and len(ls)>=2:
         idx=d.index; fit=lambda z: np.polyfit(idx.get_indexer(z.転換日),z.価格,1)
         a,b=fit(hs); q,r=fit(ls); n=len(d)-1; top=a*n+b; bot=q*n+r; start=max(idx.get_indexer(hs.転換日)[0],idx.get_indexer(ls.転換日)[0]); width=top-bot; width0=(a-q)*start+b-r
         if width>0 and width0>0 and np.isfinite(c):
             pos=(c-bot)/width*100; shape='上昇拡大型' if a>0 and q>0 and width>width0*1.15 else '安値切下げメガホン' if a>0 and q<0 else '値幅収縮候補' if width<width0*.8 else '上昇チャネル候補' if a>0 and q>0 else '下降チャネル候補' if a<0 and q<0 else 'その他'
-            ans.update({'波形':shape if -30<=pos<=130 else '旧チャネル外・再評価','チャネル位置':pos,'チャネル下限':bot,'チャネル上限':top})
+            atr=(pd.concat([d.High-d.Low,(d.High-d.Close.shift()).abs(),(d.Low-d.Close.shift()).abs()],axis=1).max(axis=1).where(d[COLS[:4]].notna().all(axis=1))).tail(14).mean()
+            age=max(n-idx.get_indexer(hs.転換日)[-1],n-idx.get_indexer(ls.転換日)[-1]); usable=bool(np.isfinite(atr) and atr>0 and width>=atr and age<=window//2 and -30<=pos<=130)
+            ans.update({'波形':shape if usable else '旧チャネル外・再評価','チャネル位置':pos,'チャネル下限':bot,'チャネル上限':top,'チャネル幅ATR':width/atr if atr>0 else np.nan,'チャネル経過':age,'チャネル有効':usable,'有効チャネル位置':pos if usable else np.nan})
     if len(ls)>=2:
         l1,l2=ls.iloc[-2],ls.iloc[-1]; mid=p[(p.種類=='H')&(p.転換日>l1.転換日)&(p.転換日<l2.転換日)]
         if len(mid):
@@ -185,8 +219,8 @@ def season(d,base,asof,start=None):
     rows=[]
     for m in range(1,13):
         z=r[r.index.month==m].c.dropna(); s=r[r.index.month==m].RS.dropna()
-        rows.append((m,len(z),z.mean()*100,z.median()*100,z.gt(0).mean()*100,z.min()*100,len(s),s.mean()*100,'参考・少数' if len(z)<5 else '参考'))
-    return pd.DataFrame(rows,columns=['月','年数','平均%','中央値%','上昇割合%','最悪%','RS年数','対比較RS平均%','信頼性']),r.reset_index(names='年月').assign(年月=lambda z:z.年月.astype(str))
+        rows.append((m,len(z),z.mean()*100,z.median()*100,z.gt(0).mean()*100,z.min()*100,len(s),s.mean()*100,'参考・少数' if len(z)<5 else '参考','比較不足' if len(s)<5 else '参考'))
+    return pd.DataFrame(rows,columns=['月','年数','平均%','中央値%','上昇割合%','最悪%','RS年数','対比較RS平均%','信頼性','RS信頼性']),r.reset_index(names='年月').assign(年月=lambda z:z.年月.astype(str))
 
 def analog(d,asof,n=60,shift=20,start=None):
     c=d.Close.loc[:asof]; c=c.loc[start:] if start is not None else c; a=c.tail(n+1)
@@ -225,7 +259,7 @@ def snapshot(t,x,w,ws,market,sector,weight=np.nan):
         for col in ['市場RS20','業種RS20','CMF','OBV20','出来高比']:
             out[k+'_'+col]=x.at[dt,col] if pd.notna(dt) and dt in x.index else np.nan
     ss,_=season(x,sector,x.index[-1],GE_START if t=='GE' else None); mo=ss.loc[ss.月.eq(x.index[-1].month)].iloc[0]
-    out.update({'当月季節年数':mo.年数,'当月平均%':mo['平均%'],'当月RS平均%':mo['対比較RS平均%']})
+    out.update({'当月季節年数':mo.年数,'当月平均%':mo['平均%'],'当月RS平均%':mo['対比較RS平均%'],'当月RS年数':mo['RS年数'],'季節性信頼性':mo['信頼性'],'季節性RS信頼性':mo['RS信頼性']})
     if pd.isna(z.Close): group='判定保留'
     elif out['ステージ'] in CONFIRMED and z.RS強さ==True and not z.警戒: group='第2ステージ・押し目研究'
     elif out['ステージ'] in CONFIRMED: group='第2ステージ・強さ/警戒確認'
@@ -374,6 +408,85 @@ def jp_uploaded(payload,etf):
     if '名称' not in x: x['名称']=''
     return x,'利用者指定・所属未確認'
 
+NOMURA_PAGE='https://nextfunds.jp/monthly_holdings/'
+
+def jp_official(payload,etf):
+    """Read dated holdings, not JPX industry list. Explicit weight or equity-only value share."""
+    import openpyxl
+    book=openpyxl.load_workbook(io.BytesIO(payload),data_only=True,read_only=True)
+    for sheet in book:
+        rows=list(sheet.values); day=pd.NaT; head=None
+        for i,row in enumerate(rows[:60]):
+            text=unicodedata.normalize('NFKC',' '.join(str(v) for v in row if v is not None)).replace(' ','')
+            m=re.search(r'(20\d{2})[年/.-](\d{1,2})[月/.-](\d{1,2})日?',text)
+            if m and pd.isna(day): day=pd.to_datetime('-'.join(m.groups()),errors='coerce')
+            if pd.isna(day):
+                for v in row:
+                    if isinstance(v,(date,pd.Timestamp)): day=pd.Timestamp(v).normalize(); break
+            keys=[norm(v).replace('％','%') for v in row]
+            ix=next((j for j,k in enumerate(keys) if k in ('銘柄コード','証券コード','コード','Ticker','ティッカー','銘柄CD','銘柄コード（国内）','銘柄コード国内')),None)
+            nx=next((j for j,k in enumerate(keys) if k in ('銘柄名','名称','銘柄名称','銘柄','Name','証券名称','証券名')),None)
+            wx=next((j for j,k in enumerate(keys) if '純資産比' in k or '組入比率' in k or k in ('保有比率%','構成比率%','構成比率','構成比','比率%')),None)
+            vx=next((j for j,k in enumerate(keys) if '評価金額' in k or '評価額' in k or '時価評価額' in k),None)
+            if ix is not None and nx is not None and (wx is not None or vx is not None): head=i; break
+        if head is None: continue
+        # Date must be in source, never fabricated from download date.
+        if pd.isna(day): raise ValueError('公式一覧の基準日が認識できません')
+        data=[]; excluded=[]; incomplete=False
+        cells=list(sheet.iter_rows(min_row=head+2))
+        for row in cells:
+            code=str(row[ix].value or '').strip().upper().removesuffix('.0').removesuffix('.T'); code=re.sub(r'\s+(JP|JT)$','',code); name=str(row[nx].value or '').strip()
+            j=wx if wx is not None else vx; cell=row[j]; v=num(str(cell.value).replace(',','').replace('%','').replace('％',''))
+            nonstock=bool(re.search('先物|現金|預金|合計|小計|債券|投資信託|純資産|その他資産|キャッシュ|未収|未払|総額',name))
+            if not re.fullmatch(r'[0-9][0-9A-Z]{3}',code) or not name or nonstock:
+                if name: excluded.append((code,name))
+                if not nonstock and np.isfinite(v) and v>0: incomplete=True
+                continue
+            if wx is not None and isinstance(cell.value,(int,float)) and '%' in cell.number_format: v*=100
+            if not np.isfinite(v) or v<0: incomplete=True; continue
+            if v>0: data.append((code+'.T',name,v))
+        tab=pd.DataFrame(data,columns=['銘柄','名称','保有比率%'])
+        if incomplete or tab.empty: raise ValueError('組入株式の比率・評価金額の欠損、または銘柄欄認識不能')
+        tab=tab.groupby('銘柄',as_index=False).agg({'名称':'first','保有比率%':'sum'})
+        if wx is None:
+            tab['保有比率%']=tab['保有比率%']/tab['保有比率%'].sum()*100
+            basis='株式評価額内比率（現金等除外・純資産比ではない）'
+        else:
+            if not 80<=tab['保有比率%'].sum()<=105: raise ValueError('公式比率合計異常・単位不明')
+            basis='公式記載比率（'+keys[wx]+'）'
+        return tab.sort_values('保有比率%',ascending=False),day,pd.DataFrame(excluded,columns=['銘柄','名称']),basis
+    raise ValueError('公式組入一覧の列形式を認識できません')
+
+def jp_official_download(etf):
+    import requests
+    from urllib.parse import urljoin,urlparse
+    code=etf.split('.')[0]; url=f'https://www.nomura-am.co.jp/fund/monthly_holdings/{code}_brd_data.xlsx'
+    headers={'User-Agent':'Mozilla/5.0','Referer':NOMURA_PAGE}
+    try:
+        r=requests.get(url,headers=headers,timeout=10); r.raise_for_status()
+    except Exception as first:
+        # Re-discover the link in the official product row if the file URL changes.
+        from html.parser import HTMLParser
+        class Rows(HTMLParser):
+            def __init__(self): super().__init__(); self.row=None; self.matches=[]
+            def handle_starttag(self,tag,attrs):
+                if tag=='tr': self.row=[[],[]]
+                if tag=='a' and self.row is not None: self.row[1].append(dict(attrs).get('href',''))
+            def handle_data(self,data):
+                if self.row is not None: self.row[0].append(data.strip())
+            def handle_endtag(self,tag):
+                if tag=='tr' and self.row is not None:
+                    if code in self.row[0]: self.matches.extend(self.row[1])
+                    self.row=None
+        page=requests.get(NOMURA_PAGE,headers=headers,timeout=8); page.raise_for_status(); parser=Rows(); parser.feed(page.text)
+        links=[]
+        for href in parser.matches:
+            u=urljoin(NOMURA_PAGE,href); q=urlparse(u)
+            if q.scheme=='https' and q.hostname in ('www.nomura-am.co.jp','nomura-am.co.jp','nextfunds.jp') and q.path.lower().endswith('.xlsx') and u!=url: links.append(u)
+        if not links: raise ValueError('公式Excelリンク取得不可: '+str(first))
+        url=links[0]; r=requests.get(url,headers=headers,timeout=10); r.raise_for_status()
+    a,b,c,d=jp_official(r.content,etf); return a,b,c,d,url
+
 def get_schedule(market,years):
     import pandas_market_calendars as mcal
     zone='America/New_York' if market=='米国株' else 'Asia/Tokyo'; now=pd.Timestamp.now(tz=zone); today=now.tz_localize(None).normalize()
@@ -420,6 +533,39 @@ def price_batch(tickers,sessions,asof,force=False):
                 except OSError: pass
     return out,pd.DataFrame(errors,columns=['銘柄','理由']),pd.DataFrame(log,columns=['銘柄','取得方式'])
 
+def repair_prices(v,t,sessions,asof):
+    d=aligned(v,sessions); _,jump=quality(d)
+    if t in SPLITS and jump and any(k in jump for k in ('2026-03-30','2026-04-01')):
+        try:
+            import yfinance as yf
+            q=clean(yf.Ticker(t).history(start=str(sessions[0].date()),end=str((asof+pd.Timedelta(days=1)).date()),auto_adjust=True,repair=True,actions=True,timeout=10),t)
+            q=aligned(q,sessions); _,bad=quality(q); common=d.Close.dropna().index.intersection(q.Close.dropna().index); recent=common[common>=pd.Timestamp('2026-04-08')][-20:]
+            if not bad and len(recent)>=5 and q.Close.notna().sum()>=d.Close.notna().sum() and q.Close.index[-1]==asof and pd.notna(q.Close.iloc[-1]) and ((q.Close.loc[recent]/d.Close.loc[recent]-1).abs()<.005).all():
+                return q,'','repair=True 再取得・急変解消・直近価格照合済（独立照合なし）'
+        except Exception: pass
+    return checked_quality(d,t)
+
+def enrich402(tab):
+    tab=tab.copy()
+    for name,key in [('強さ順位','業種RS20'),('改善順位','業種RS改善'),('保有順位','一覧記載比率%'),('寄与順位','概算20日寄与pt')]:
+        tab[name]=tab[key].rank(method='min',ascending=False).astype('Int64')
+    def reason(z):
+        stage=z['ステージ']; confirmed=stage in CONFIRMED; rs=z['RS強さ']; warn=z['警戒']; state=z['押し目状態']; sec=z['業種状態']
+        gate='判定保留' if pd.isna(z.Close) or stage=='不明' else '第2ステージ' if confirmed else '移行・上昇形監視' if stage in PRE else '対象外・警戒'
+        if confirmed and warn==True: category='第2ステージ・警戒'
+        elif confirmed: category='第2ステージ・'+str(state)
+        elif stage in PRE: category='移行・上昇形監視'
+        else: category=gate
+        a='成立' if rs==True else '不明' if pd.isna(rs) else '不足'
+        b='警戒' if warn==True else '不明' if pd.isna(warn) else '警戒条件なし'
+        msg=f'{stage}｜{state}。業種: {sec}。個別RS: {a}。{b}。売買圧力 {z["圧力4条件"]:.0f}/4。週終値 {z["週終値"]:.2f}／30週線 {z["MA30"]:.2f}、4週傾き {z["MA30傾き"]:+.2f}%。突破日 {str(z["突破日"])[:10]}、突破監視 {z["突破監視"]}。'
+        return pd.Series([gate,category,a,b,msg.replace('nan','不明')])
+    tab[['研究区分','現在の状況','RS条件','警戒状況','初心者向け解説']]=tab.apply(reason,axis=1)
+    # Approaching support must be above it; negative signed distances are not "closest good pullback".
+    ds=tab[['距離10ATR','距離20ATR','距離50ATR']]; tab['支持線上の最短距離ATR']=ds.where(ds.ge(0)).min(axis=1)
+    tab['押し目接近順位']=tab['支持線上の最短距離ATR'].where(tab['ステージ'].isin(CONFIRMED)&tab['RS強さ'].eq(True)&tab['警戒'].eq(False)).rank(method='min').astype('Int64')
+    return tab
+
 def zip_bytes(tables,notes):
     b=io.BytesIO()
     with zipfile.ZipFile(b,'w',zipfile.ZIP_DEFLATED) as z:
@@ -428,67 +574,91 @@ def zip_bytes(tables,notes):
     return b.getvalue()
 
 def scan(market,etf,limit,years,force,upload=None):
-    start=time.perf_counter(); timings=[]; errors=[]
+    start=time.perf_counter(); timings=[]; errors=[]; requested_etf=etf
     sectors=US if market=='米国株' else JP; bench='SPY' if market=='米国株' else '1306.T'
     sc,asof=get_schedule(market,years); sessions=sc.index[(sc.index<=asof)&(sc.index>=asof-pd.DateOffset(years=years))]
     data,err,log=price_batch([bench,*sectors],sessions,asof,force); errors.append(err); timings.append(('市場取得',time.perf_counter()-start))
-    if bench not in data or etf not in data: raise ValueError('市場または選択ETFの最新確定足がありません。再取得してください。')
-    t0=time.perf_counter(); raw={}; jumps={}
-    for t,v in data.items(): raw[t],jumps[t]=quality(aligned(v,sessions))
-    b=raw[bench]; sec=raw[etf]; ss=[]; sf={}
+    if bench not in data: raise ValueError('市場の最新確定足がありません。再取得してください。')
+    t0=time.perf_counter(); raw={}; jumps={}; recovery={}
+    for t,v in data.items(): raw[t],jumps[t],recovery[t]=repair_prices(v,t,sessions,asof)
+    b=raw[bench]; ss=[]; sf={}
     for t,d in raw.items():
         x,w,ws=features(d,b,b,sc); sf[t]=x; z=x.iloc[-1]
-        ss.append({'ETF':t,'業種':sectors.get(t,'市場'),'ステージ':z.ステージ,'RS20':z.市場RS20,'RS60':z.市場RS60,'RS改善':z.市場RS改善,'株価20日':z.株価20日,'週終値':z.週終値,'30週線':z.MA30,'30週傾き':z.MA30傾き,'圧力4条件':z.圧力4条件,'価格急変':jumps[t],'最新日':str(asof.date())})
-    sm=pd.DataFrame(ss); timings.append(('市場判定',time.perf_counter()-t0)); t0=time.perf_counter()
-    excluded=pd.DataFrame(); source=''; day=None
+        ss.append({'ETF':t,'業種':sectors.get(t,'市場'),'ステージ':z.ステージ,'RS20':z.市場RS20,'RS60':z.市場RS60,'RS改善':z.市場RS改善,'株価20日':z.株価20日,'週終値':z.週終値,'30週線':z.MA30,'30週傾き':z.MA30傾き,'圧力4条件':z.圧力4条件,'価格急変':jumps[t],'価格品質':recovery[t],'最新日':str(asof.date())})
+    sm=pd.DataFrame(ss)
+    choices=sm[sm.ETF.ne(bench)].copy(); choices['優先']=np.select([choices.ステージ.isin(CONFIRMED)&choices.RS20.gt(0)&choices.RS60.gt(0),choices.RS20.gt(0)&choices.RS改善.gt(0),choices.RS20.gt(0)],[0,1,2],default=3)
+    if etf=='AUTO':
+        choices=choices[choices.RS20.notna()];
+        if choices.empty: raise ValueError('自動選択に必要なセクターRS不足')
+        etf=choices.sort_values(['優先','RS20'],ascending=[True,False]).iloc[0].ETF
+    if etf not in raw: raise ValueError('選択ETFの価格取得不足')
+    sec=raw[etf]; sm['セクターRS順位']=sm.RS20.where(sm.ETF.ne(bench)).rank(ascending=False,method='min').astype('Int64'); sm=sm.sort_values('セクターRS順位',na_position='last')
+    timings.append(('市場判定',time.perf_counter()-t0)); t0=time.perf_counter()
+    excluded=pd.DataFrame(); source=''; day=None; basis='未取得'; verified=False; holding_note=''
     if upload is not None:
-        if market=='米国株': members,day,excluded=parse_holdings(upload); source='利用者添付保有一覧・所属未外部照合'
-        else: members,source=jp_uploaded(upload,etf)
-    elif market=='米国株': members,day,excluded,source=download_holdings(etf)
-    else: members,source=jp_members(etf); source='JPX業種分類・代表銘柄（ETF実保有ではない） '+source
+        if market=='米国株': members,day,excluded=parse_holdings(upload); source='利用者添付保有一覧・所属未外部照合'; basis='利用者添付記載比率'
+        else:
+            try: members,day,excluded,basis=jp_official(upload,etf); source='利用者添付組入一覧・ETF一致未外部照合'
+            except Exception: members,source=jp_uploaded(upload,etf)
+        holding_note='添付ファイルは対象ETF一致を利用者が確認してください。'
+    elif market=='米国株': members,day,excluded,source=download_holdings(etf); basis='公式保有比率'; verified=True
+    else:
+        try: members,day,excluded,basis,source=jp_official_download(etf); verified=True
+        except Exception as e:
+            holding_note='公式組入一覧取得・解析不可: '+str(e)[:400]; members,source=jp_members(etf); source='JPX業種分類・代表銘柄（ETF実保有ではない） '+source
     if members.empty: raise ValueError('候補一覧が空です')
     if market=='日本株': members['銘柄']=members['銘柄'].astype(str).str.upper().map(lambda s:s if s.endswith('.T') else s+'.T'); members=members[members['銘柄'].str.fullmatch(r'[0-9][0-9A-Z]{3}\.T')]
     members=members.drop_duplicates('銘柄'); chosen=members.head(limit).copy(); timings.append(('構成一覧',time.perf_counter()-t0)); t0=time.perf_counter()
     p,err,lg=price_batch(chosen.銘柄.tolist(),sessions,asof,force); errors.append(err); timings.append(('個別株取得',time.perf_counter()-t0)); t0=time.perf_counter()
     info={}; rows=[]; hist=[]; weights=chosen.set_index('銘柄')['保有比率%']; names=chosen.set_index('銘柄')['名称']
-    weight_valid=market=='米国株' and pd.notna(day) and day.normalize()==asof.normalize()
+    lag=(asof.normalize()-pd.Timestamp(day).normalize()).days if pd.notna(day) else None
+    weight_valid=bool(lag is not None and 0<=lag<=(7 if market=='米国株' else 45) and members['保有比率%'].notna().all())
+    weight_status=('同日' if lag==0 else f'{lag}日前の一覧・参考') if weight_valid else '保有比率未取得・日付不明・未来または古い一覧'
+    if not verified and upload is not None: weight_status+='／添付ETF未照合'
     for t,v in p.items():
         try:
-            d,j=quality(aligned(v,sessions)); x,w,ws=features(d,b,sec,sc); z=snapshot(t,x,w,ws,b,sec,num(weights[t]) if weight_valid else np.nan); z['名称']=names[t]; q=sf[etf].iloc[-1]; z['業種ステージ']=q.ステージ; z['業種対市場RS20']=q.市場RS20; z['業種状態']='強い第2ステージ' if q.ステージ in CONFIRMED and q.市場RS20>0 and q.市場RS60>0 else '改善監視' if q.市場RS20>0 and q.市場RS改善>0 else '強さ確認待ち';
+            d,j,qn=checked_quality(aligned(v,sessions),t); x,w,ws=features(d,b,sec,sc); z=snapshot(t,x,w,ws,b,sec,num(weights[t]) if weight_valid else np.nan); z['名称']=names[t]; q=sf[etf].iloc[-1]; z['業種ステージ']=q.ステージ; z['業種対市場RS20']=q.市場RS20; z['業種状態']='強い第2ステージ' if q.ステージ in CONFIRMED and q.市場RS20>0 and q.市場RS60>0 else '改善監視' if q.市場RS20>0 and q.市場RS改善>0 else '強さ確認待ち';
             if z['分類']=='第2ステージ・押し目研究' and z['業種状態']!='強い第2ステージ': z['分類']='第2ステージ・強さ/警戒確認'
-            z['一覧記載比率%']=weights[t]; z['価格急変']=j; info[t]=(x,w,ws); rows.append(z)
+            z['一覧記載比率%']=weights[t]; z['価格急変']=j; z['価格品質']=qn; z['保有比率基準日']=str(day)[:10] if pd.notna(day) else '不明'; z['比率の意味']=basis; z['保有比率状態']=weight_status; info[t]=(x,w,ws); rows.append(z)
             hist.append(x.tail(160)[COLS+['ステージ','押し目状態','市場RS20','業種RS20','CMF','OBV20','MA20','MA50','MA200','ATR']].rename_axis('日付').reset_index().assign(銘柄=t))
         except Exception as e: errors.append(pd.DataFrame([(t,str(e))],columns=['銘柄','理由']))
     tab=pd.DataFrame(rows)
     if tab.empty: raise ValueError('全個別株の分析が失敗しました')
+    tab=enrich402(tab)
     # Weighted breadth only on successfully evaluated stocks; no silent full-fund extrapolation.
     valid=tab['保有比率%'].notna()&tab['株価20日'].notna(); w=tab.loc[valid,'保有比率%']; cov=w.sum() if weight_valid else np.nan
     valid_rs=tab['業種RS20'].notna(); pos=tab['株価20日'].notna(); pressure=tab['圧力4条件'].notna()
     breadth=pd.DataFrame([{'候補総数':len(members),'要求数':len(chosen),'分析成功数':len(tab),'有効保有比率合計%':cov,'株価上昇数':int(tab['株価20日'].gt(0).sum()),'株価比較可能数':int(pos.sum()),'対業種RS正数':int(tab['業種RS20'].gt(0).sum()),'RS比較可能数':int(valid_rs.sum()),'圧力評価数':int(pressure.sum()),'均等平均20日%':tab['株価20日'].mean(),'保有比率加重20日%':(w*tab.loc[valid,'株価20日']).sum()/cov if cov>0 else np.nan,'上昇銘柄保有比率%':w[tab.loc[valid,'株価20日'].gt(0)].sum() if weight_valid else np.nan,'部分寄与合計pt':tab['概算20日寄与pt'].sum(min_count=1)}])
+    br=breadth.iloc[0]; stageok=tab.ステージ.isin(CONFIRMED); pre=tab.ステージ.isin(PRE); stvalid=tab['保有比率%'].notna()&tab.ステージ.ne('不明')&tab.Close.notna(); stw=tab.loc[stvalid,'保有比率%']
+    breadth['比率状態']=weight_status; breadth['比率の意味']=basis; breadth['保有一覧日']=str(day)[:10] if pd.notna(day) else '不明'; breadth['上昇割合%']=br['株価上昇数']/br['株価比較可能数']*100 if br['株価比較可能数'] else np.nan; breadth['対業種RS正割合%']=br['対業種RS正数']/br['RS比較可能数']*100 if br['RS比較可能数'] else np.nan
+    breadth['第2ステージ数']=int(stageok.sum()); breadth['移行監視数']=int(pre.sum()); breadth['ステージ判定済比率%']=stw.sum() if weight_valid and len(stw) else np.nan; breadth['第2ステージ保有比率%']=stw[stageok.loc[stvalid]].sum() if weight_valid and len(stw) else np.nan; breadth['移行監視保有比率%']=stw[pre.loc[stvalid]].sum() if weight_valid and len(stw) else np.nan
     # Compare against weighted portfolio excluding self only when the analyzed stock set is complete and dated.
     tab['自己除外RS20参考']=np.nan
-    if weight_valid and len(tab)==len(members) and valid.all() and cov>=98:
+    if weight_valid and verified and len(tab)==len(members) and valid.all() and cov>=98:
         contribution=(tab['保有比率%']*tab['株価20日']).sum(); denom=cov-tab['保有比率%']; other=(contribution-tab['保有比率%']*tab['株価20日'])/denom.replace(0,np.nan); tab['自己除外RS20参考']=((1+tab['株価20日']/100)/(1+other/100)-1)*100
     timings.append(('個別株判定・波形・季節性',time.perf_counter()-t0)); timings.append(('合計',time.perf_counter()-start))
-    notes=f'v{VERSION}\n{market} {etf} 基準日 {asof.date()}\n候補元 {source}\n保有一覧日 {day}\n比率同日有効 {weight_valid}\n現在の構成銘柄。現在の比率で過去騰落率を加重した参考値。実資金流入ではない。\n週足の構造と日足押し目を分離。第2ステージは独自定義、将来保証なし。\n価格は配当分割調整済み。急変隔離・欠損は補完しない。\nキャッシュはサーバー内。再起動で消失する場合あり。\n研究目的。'
-    tables={'市場セクター':sm,'全候補':tab,'構成一覧':members,'除外':excluded,'エラー':pd.concat(errors,ignore_index=True),'取得方式':pd.concat([log,lg],ignore_index=True),'処理時間':pd.DataFrame(timings,columns=['処理','秒']),'内部状況':breadth,'直近160日':pd.concat(hist,ignore_index=True)}
+    notes=f'v{VERSION}\n{market} {etf} 基準日 {asof.date()}\n候補元 {source}\n保有一覧日 {day}\n比率状態 {weight_status}\n比率の意味 {basis}\n取得注意 {holding_note}\n分割出典 {SPLIT_SOURCE}\n公開一覧時点の構成銘柄・比率で過去騰落率を加重した参考値。実資金流入ではない。\n週足の構造と日足押し目を分離。第2ステージは独自定義、将来保証なし。\n価格は配当分割調整済み。急変隔離・欠損は補完しない。\nキャッシュはサーバー内。再起動で消失する場合あり。\n研究目的。'
+    top=tab[tab.研究区分.isin(['第2ステージ','移行・上昇形監視'])].sort_values('強さ順位').head(10)
+    notes+='\n\n【相談用要約】\n市場 '+str(sm.loc[sm.ETF.eq(bench),'ステージ'].iloc[0])+'／業種 '+etf+' '+str(sf[etf].iloc[-1].ステージ)+'\n'+f'分析 {len(tab)}/{len(chosen)}、第2ステージ {int(stageok.sum())}、移行監視 {int(pre.sum())}。\n'+top[['銘柄','名称','強さ順位','一覧記載比率%','初心者向け解説']].to_csv(index=False,na_rep='不明')
+    tables={'市場セクター':sm,'全候補':tab,'構成一覧':members,'除外':excluded,'エラー':pd.concat(errors,ignore_index=True),'取得方式':pd.concat([log,lg],ignore_index=True),'処理時間':pd.DataFrame(timings,columns=['処理','秒']),'内部状況':breadth,'保有情報':pd.DataFrame([{'出典':source,'基準日':str(day),'比率状態':weight_status,'比率の意味':basis,'取得注意':holding_note}]),'直近160日':pd.concat(hist,ignore_index=True)}
     for t in (bench,etf): tables[t+'季節性']=season(raw[t],b,asof)[0]
-    return {'tables':tables,'notes':notes,'zip':zip_bytes(tables,notes),'info':info,'sector':sf[etf],'base':b,'sec_raw':sec,'date':asof,'etf':etf,'market':market}
+    return {'tables':tables,'notes':notes,'zip':zip_bytes(tables,notes),'info':info,'sector':sf[etf],'base':b,'sec_raw':sec,'date':asof,'etf':etf,'market':market,'weight_status':weight_status,'basis':basis,'holding_note':holding_note,'source':source,'requested_etf':requested_etf}
 
 def app():
     import streamlit as st
     import plotly.graph_objects as go
     st.set_page_config(page_title='第2ステージ・押し目研究 v4',layout='wide')
-    st.title('第2ステージ最優先・押し目総合研究'); st.caption('v4.0.1 新規設計｜研究用・自動発注なし｜確定足のみ')
+    st.title('第2ステージ最優先・押し目総合研究'); st.caption('v4.0.2 第2ステージ・高速ランキング｜研究用・自動発注なし｜確定足のみ')
     with st.sidebar:
         market=st.radio('市場',['米国株','日本株']); sectors=US if market=='米国株' else JP
-        etf=st.selectbox('探索セクター',list(sectors),index=list(sectors).index('XLI') if market=='米国株' else 0,format_func=lambda t:t+'｜'+sectors[t])
+        etf=st.selectbox('探索セクター',['AUTO',*sectors],index=0,format_func=lambda t:'自動選択（強い第2ステージ優先）' if t=='AUTO' else t+'｜'+sectors[t])
         limit=st.selectbox('探索銘柄数',[10,20,40,100,10000] if market=='米国株' else [10,20,40,100],index=1,format_func=lambda n:'全候補' if n==10000 else f'{n}銘柄')
         years=st.selectbox('取得履歴年数（初回取得に時間）',[3,6,10],index=1)
-        upload=st.file_uploader('公式保有XLSX（米国）／JPX公式Excel・候補CSV（日本、任意）',type=['xlsx'] if market=='米国株' else ['xlsx','xls','csv'],key='upload_'+market)
-        if market=='日本株': st.markdown(f'[JPX公式・東証上場銘柄一覧]({JPX_PAGE})'); st.caption('通常は添付不要。自動取得に失敗した場合だけ公式Excelを添付。')
+        upload=st.file_uploader('公式ETF組入Excel（米国・日本）／JPX公式Excel・候補CSV（任意）',type=['xlsx'] if market=='米国株' else ['xlsx','xls','csv'],key='upload_'+market)
+        if market=='日本株': st.markdown(f'[公式ETF組入全銘柄Excel]({NOMURA_PAGE}) / [JPX公式一覧]({JPX_PAGE})'); st.caption('通常は添付不要。自動取得に失敗した場合だけ公式Excelを添付。')
         force=st.checkbox('保存済み価格を使わず再取得')
         go_run=st.button('高速探索を実行',type='primary')
+        if etf=='AUTO' and upload is not None: st.warning('自動選択とファイル添付は併用できません。対象ETFを指定してください。'); go_run=False
     if go_run:
         try:
             with st.spinner('確定足取得・ステージ・押し目の分析中…'): st.session_state['result4']=scan(market,etf,limit,years,force,upload.getvalue() if upload else None)
@@ -498,22 +668,48 @@ def app():
     if 'result4' not in st.session_state: st.info('左の設定から探索を実行してください。初回は20銘柄を推奨。'); return
     r=st.session_state['result4']; tables=r['tables']; tab=tables['全候補']; asof=r['date']; selected_etf=etf; etf=r['etf']
     st.info(f'保存済み結果：{r["market"]} {etf} ｜確定日 {asof.date()}。設定を変えた場合は探索ボタンを押してください。')
-    if r['market']!=market or selected_etf!=etf: st.warning('左の市場設定と保存済み結果が異なります。')
-    st.subheader('① 市場・セクターの状態'); st.dataframe(tables['市場セクター'].round(3),hide_index=True,use_container_width=True)
-    st.subheader('② 第2ステージと押し目を別々に見る')
-    a,b,c=st.columns(3); a.metric('分析成功',len(tab)); b.metric('第2ステージ研究対象',int(tab.分類.eq('第2ステージ・押し目研究').sum())); c.metric('移行前・上昇形監視',int(tab.分類.eq('移行前・上昇形監視').sum()))
-    st.caption('第2ステージは週足30週線・抵抗突破履歴から判定。RS・セクター・出来高・波形は別評価。2上昇形・突破履歴なしは監視枠。')
-    groups=st.multiselect('表示分類',tab.分類.unique().tolist(),default=[v for v in ['第2ステージ・押し目研究','第2ステージ・強さ/警戒確認','移行前・上昇形監視'] if v in tab.分類.unique()])
-    sort=st.selectbox('並べ替え',['押し目状態','保有比率%','業種RS20','業種RS改善','概算20日寄与pt','チャネル位置','距離20ATR'])
-    z=tab[tab.分類.isin(groups)].sort_values(sort,ascending=sort in ['押し目状態','チャネル位置','距離20ATR'],na_position='last')
-    st.dataframe(z[['銘柄','名称','分類','ステージ','業種状態','押し目状態','Close','保有比率%','業種RS20','業種RS改善','圧力4条件','距離20ATR','週足押し目参考','週接触履歴','週価格反発','波形','W字','当月季節年数','反発確認最終日','反発確認経過日']].round(3),hide_index=True,use_container_width=True)
-    st.subheader('③ ETF内の影響・上昇の広がり'); st.dataframe(tables['内部状況'].round(3),hide_index=True); st.caption('現在比率による概算。比率日付不一致なら計算しません。日本株JPX一覧は実保有ではありません。'); st.dataframe(tab[['銘柄','一覧記載比率%','概算20日寄与pt','自己除外RS20参考']].sort_values('一覧記載比率%',ascending=False).round(3),hide_index=True)
-    st.subheader('④ 相談データ保存'); st.dataframe(tables['処理時間'].round(3),hide_index=True); st.download_button('ChatGPT相談用・総合ZIP保存',r['zip'],f'stage401_{etf}_{asof.date()}.zip','application/zip',on_click='ignore'); st.caption('画面の操作・ZIP保存では取得済み結果を再利用します。')
+    if r['market']!=market or selected_etf!=r.get('requested_etf',etf): st.warning('左の市場設定と保存済み結果が異なります。')
+    def display_frame(df):
+        return df.round(3).astype(object).where(df.notna(),'不明・対象外').astype(str)
+    br=tables['内部状況'].iloc[0]; secrow=tables['市場セクター'].loc[tables['市場セクター'].ETF.eq(etf)].iloc[0]; marketrow=tables['市場セクター'].loc[tables['市場セクター'].業種.eq('市場')].iloc[0]
+    def fmt(v,suffix=''):
+        return f'{v:,.2f}{suffix}' if pd.notna(v) else '不明'
+    st.subheader('① 今日の判断（確定足）')
+    a,b,c=st.columns(3); a.metric('市場ステージ',marketrow.ステージ); b.metric('選択業種RS20',fmt(secrow.RS20,'%')); c.metric('第2ステージ銘柄',f'{int(br.第2ステージ数)}/{len(tab)}')
+    st.write(f"**{etf} {secrow.業種}：{secrow.ステージ}** ／ RS改善 {fmt(secrow.RS改善,'pt')} ／ 移行・上昇形監視 {int(br.移行監視数)}銘柄")
+    if secrow.ステージ not in CONFIRMED or not (secrow.RS20>0 and secrow.RS60>0): st.info('選択業種は強い第2ステージの条件が未成立。個別株は監視・比較用です。')
+    st.caption(f"分析成功 {len(tab)}/{int(br.要求数)}、候補全体 {int(br.候補総数)}。順位は今回の比較可能銘柄内。保有一覧日 {br['保有一覧日']}。保有情報：{r['weight_status']}｜{r['basis']}。")
+    if r['holding_note']: st.warning(r['holding_note'])
+    if secrow.価格急変: st.warning('選択業種に未解消の急変あり。長期比較は慎重に扱ってください。')
+    if marketrow.価格急変: st.warning('市場に未解消の急変あり。長期RS・季節性・検証を慎重に扱ってください。')
+    if '暫定' in str(marketrow.価格品質): st.warning('市場の分割を暫定補正しています。独立照合未完了、過去出来高は保留。')
+    st.download_button('ChatGPT相談用・総合ZIP保存',r['zip'],f'stage402_{etf}_{asof.date()}.zip','application/zip',on_click='ignore',key='zip_top402')
+    st.subheader('② セクター内ランキング')
+    scope=st.radio('対象',['第2ステージ＋移行監視','第2ステージのみ','移行監視のみ','全候補'],horizontal=True)
+    views={'強さ（対業種RS20）':('強さ順位',True),'改善速度':('改善順位',True),'保有比率':('保有順位',True),'押し目接近（第2ステージ・RS成立・警戒なし）':('押し目接近順位',True),'ETF概算寄与':('寄与順位',True)}
+    sort=st.selectbox('ランキングの見方',list(views)); key,asc=views[sort]
+    mask=tab.研究区分.isin(['第2ステージ','移行・上昇形監視']) if scope=='第2ステージ＋移行監視' else tab.研究区分.eq('第2ステージ') if scope=='第2ステージのみ' else tab.研究区分.eq('移行・上昇形監視') if scope=='移行監視のみ' else pd.Series(True,index=tab.index)
+    z=tab[mask & tab[key].notna()].sort_values(key,ascending=asc)
+    cols=list(dict.fromkeys([key,'銘柄','名称','ステージ','現在の状況','Close','一覧記載比率%','業種RS20','業種RS改善','圧力4条件','RS条件','警戒状況','距離20ATR','有効チャネル位置','初心者向け解説']))
+    if z.empty: st.info('この条件の順位対象なし。全候補または別の順位を選択してください。')
+    st.dataframe(display_frame(z[cols]),hide_index=True,use_container_width=True)
+    st.subheader('③ ETF内の影響・上昇の広がり')
+    a,b,c=st.columns(3); a.metric('上昇銘柄割合',fmt(br['上昇割合%'],'%')); b.metric('対業種RSプラス割合',fmt(br['対業種RS正割合%'],'%')); c.metric('均等平均20日',fmt(br['均等平均20日%'],'%'))
+    a,b,c=st.columns(3); a.metric('分析済み保有比率',fmt(br['有効保有比率合計%'],'%')); b.metric('第2ステージ保有比率',fmt(br['第2ステージ保有比率%'],'%')); c.metric('上昇銘柄保有比率',fmt(br['上昇銘柄保有比率%'],'%'))
+    st.caption('保有比率は一覧時点の値。株式評価額内比率の場合は純資産比ではありません。分析済み分のみ集計、未分析分は推測しません。概算寄与は実際の寄与・資金流入額ではありません。')
+    st.dataframe(display_frame(tab[['銘柄','名称','保有順位','一覧記載比率%','概算20日寄与pt','自己除外RS20参考','保有比率状態']].sort_values('保有順位')),hide_index=True,use_container_width=True)
+    with st.expander('市場・全セクター比較／内部状況'):
+        st.dataframe(display_frame(tables['市場セクター']),hide_index=True,use_container_width=True); st.dataframe(display_frame(tables['内部状況']),hide_index=True)
+    st.subheader('④ 相談データ・処理時間'); st.dataframe(display_frame(tables['処理時間']),hide_index=True)
+    st.download_button('ChatGPT相談用・総合ZIP保存',r['zip'],f'stage402_{etf}_{asof.date()}.zip','application/zip',on_click='ignore',key='zip_bottom402')
+    st.caption('ZIP保存・順位切替は取得済み結果を再利用。個別詳細とバックテストは下で必要時のみ。')
+    with st.expander('短い相談文をコピーする（ZIPを送れない場合）'):
+        st.code(r['notes'],language=None)
     with st.expander('取得不足・除外・設定'):
         st.write(r['notes']); st.dataframe(tables['エラー']); st.dataframe(tables['除外']); st.dataframe(tables['取得方式'])
     if not st.checkbox('⑤ 個別の詳細・波形・季節性を開く'): return
     t=st.selectbox('詳しく見る銘柄',list(r['info'])); x,w,ws=r['info'][t]; row=tab.loc[tab.銘柄.eq(t)].iloc[0]; st.write(row.説明)
-    st.dataframe(row.to_frame('値').astype(str),use_container_width=True)
+    st.dataframe(row.to_frame('値').astype(object).where(row.to_frame('値').notna(),'不明・対象外').astype(str),use_container_width=True)
     for label,d,mas in [('日足',x.tail(180),['MA10','MA20','MA50','MA200']),('確定週足',w.join(ws[['MA30','MA10']]).tail(120),['MA10','MA30'])]:
         fig=go.Figure(go.Candlestick(x=d.index,open=d.Open,high=d.High,low=d.Low,close=d.Close,increasing_line_color='#d62728',decreasing_line_color='#16834a',name='株価'))
         for m in mas: fig.add_scatter(x=d.index,y=d[m],name=m,mode='lines')
@@ -536,6 +732,6 @@ def app():
     begin=st.date_input('検証開始',value=max(x.index[0],asof-pd.DateOffset(years=3)).date(),max_value=asof.date()); fee=st.number_input('片道費用(bp)',0.,100.,10.,5.)
     if st.checkbox('バックテスト実行'):
         tr,ag,sk=backtest(x,r['sector'],begin,cost=fee/10000); details.update({'検証明細':tr,'検証集計':ag,'検証除外':sk}); st.dataframe(ag.round(3),hide_index=True); st.caption('期間・方式ごとに重複保有を除外。前半後半は記述比較で最適化なし。ATR損切りは日足で近似。')
-    st.download_button('詳細・検証つき相談ZIP',zip_bytes(details,r['notes']+f'\n選択 {t} 類似期間 {n} 費用 {fee}bp'),f'stage401_{etf}_{t}_{asof.date()}.zip','application/zip',on_click='ignore')
+    st.download_button('詳細・検証つき相談ZIP',zip_bytes(details,r['notes']+f'\n選択 {t} 類似期間 {n} 費用 {fee}bp'),f'stage402_{etf}_{t}_{asof.date()}.zip','application/zip',on_click='ignore')
 
 if __name__=='__main__': app()
