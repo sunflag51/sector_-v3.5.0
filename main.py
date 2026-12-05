@@ -1,4 +1,4 @@
-"""v5.1.1 Sector-first RS line research. New stage engine/UI; reused data adapters only."""
+"""v5.2.0 Sector-first RS line research. New stage engine/UI; reused data adapters only."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='5.1.1'
+VERSION='5.2.0'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -533,11 +533,14 @@ def members_for(market,etf,upload=None):
     if a.empty: raise ValueError('構成候補なし')
     return dict(members=a,day=day,basis=basis,source=source,note=note,verified=verified,rawfile=rawfile,excluded=excluded)
 
-def scan_members(o,etf,limit,force=False,upload=None):
-    begin=time.perf_counter(); m=members_for(o['market'],etf,upload); members=m['members']; asof=o['asof']; a=members.head(limit).copy(); b=o['raw'][o['bench']]; sec=o['raw'][etf]
+def scan_members(o,etf,limit,force=False,upload=None,prepared=None):
+    begin=time.perf_counter(); m=prepared[0] if prepared is not None else members_for(o['market'],etf,upload); members=m['members']; asof=o['asof']; a=members.head(limit).copy(); b=o['raw'][o['bench']]; sec=o['raw'][etf]
     lag=(asof.normalize()-pd.Timestamp(m['day']).normalize()).days if pd.notna(m['day']) else None
     valid=lag is not None and 0<=lag<=(7 if o['market']=='米国株' else 45) and members['保有比率%'].notna().all(); status=f'{lag}日前の一覧・参考' if valid else '比率未取得・日付不明・古い/未来の一覧'; status+='／添付ETF未照合' if upload is not None else ''
-    p,errors,log=price_batch(a.銘柄.tolist(),o['sessions'],asof,force); rows=[]; info={}; memberidx=a.set_index('銘柄'); extra=[]
+    if prepared is None: p,errors,log=price_batch(a.銘柄.tolist(),o['sessions'],asof,force)
+    else:
+        _,allp,allerr,alllog=prepared; wanted=set(a.銘柄); p={t:allp[t] for t in a.銘柄 if t in allp}; errors=allerr[allerr.銘柄.astype(str).map(lambda t:bool(wanted.intersection(t.split(','))))].copy(); log=alllog[alllog.銘柄.isin(wanted)].copy()
+    rows=[]; info={}; memberidx=a.set_index('銘柄'); extra=[]
     for t,v in p.items():
         try:
             d,j,n=checked_quality(aligned(v,o['sessions']),t); q,x,w,sh=analyze(t,d,b,sec,o['sc'],asof,memberidx.at[t,'名称'],n,j); wt=num(memberidx.at[t,'保有比率%']); q['一覧記載比率%']=wt; q['分析用比率%']=wt if valid else np.nan; q['概算寄与pt']=wt*q['株価20日%']/100 if valid else np.nan; q['対業種RS順位参考']=np.nan; q['個別強さ']='成立' if all(num(q[k])>0 for k in ['対市場RS20%','対市場RS60%','対業種RS20%','対業種RS60%']) else '未確認'; q['反発圧力確認']='成立' if q['日足状況']=='価格反発（当日）' and q['個別強さ']=='成立' and num(q['売買圧力4'])>=3 else '未確認'; rows.append(q); info[t]=(x,w,sh)
@@ -581,6 +584,138 @@ def report_zip(o,r=None,detail=None):
             raw=r['m']['rawfile']; ext='.xlsx' if raw.startswith(b'PK') else '.xls' if raw.startswith(b'\xd0\xcf') else '.bin'; z.writestr('解析できなかった公式組入原本'+ext,raw)
     return b.getvalue()
 
+# v5.2.0: Multi-sector research. Rank comparable measures, not an unvalidated total score.
+MULTI_MODES=['RS20/50 GC（直近）','RS20押し目接近','RS20反発（当日）','RS20反復上昇','価格・RS同日反発','相対強さ','RS改善','保有比率','概算寄与']
+
+def multi_scan(o,etfs,limit,force=False):
+    from concurrent.futures import ThreadPoolExecutor
+    begin=time.perf_counter(); eligible=o['sectors'].set_index('銘柄'); etfs=list(dict.fromkeys(etfs))
+    if not etfs or any(t not in eligible.index or eligible.at[t,'区分'] not in (GROUP2,GROUP1) or t not in o['raw'] for t in etfs): raise ValueError('A・Bの分析可能セクターを選択してください')
+    if len(etfs)*limit>800: raise ValueError('一括要求は最大800件。セクター数または各銘柄数を減らしてください')
+    def get(t):
+        try: return t,members_for(o['market'],t),''
+        except Exception as e: return t,None,str(e)
+    with ThreadPoolExecutor(max_workers=min(4,len(etfs))) as pool: results=list(pool.map(get,etfs))
+    holdings_seconds=time.perf_counter()-begin; members={t:m for t,m,e in results if m is not None}; failures=[(t,e) for t,m,e in results if m is None]; tickers=list(dict.fromkeys(k for m in members.values() for k in m['members'].head(limit).銘柄))
+    if not tickers: raise ValueError('構成銘柄取得失敗: '+str(failures))
+    t0=time.perf_counter(); prices,err,log=price_batch(tickers,o['sessions'],o['asof'],force); price_seconds=time.perf_counter()-t0
+    t0=time.perf_counter(); scans={}; tables=[]; counts=[]
+    for t,m in members.items():
+        try:
+            r=scan_members(o,t,limit,force,prepared=(m,prices,err,log)); scans[t]=r
+            q=r['tab'].copy(); q.insert(0,'ETF',t); q.insert(1,'セクター',eligible.at[t,'名称']); q.insert(2,'セクター区分',eligible.at[t,'区分']); q['候補元']=m['source']; q['比率基準']=m['basis']; q['保有一覧日']=m['day']; q['保有比率状態']=r['status']; q['公式保有一覧']=m['verified']; tables.append(q)
+            counts.append({'ETF':t,'セクター':eligible.at[t,'名称'],'セクター区分':eligible.at[t,'区分'],**r['breadth'],'一覧日':m['day'],'比率基準':m['basis'],'比率状態':r['status'],'候補元':m['source'],'注意':m['note']})
+        except Exception as e: failures.append((t,str(e)))
+    if not tables: raise ValueError('個別分析成功なし: '+str(failures))
+    return dict(etfs=etfs,limit=limit,scans=scans,tab=pd.concat(tables,ignore_index=True),counts=pd.DataFrame(counts),failures=pd.DataFrame(failures,columns=['ETF','理由']),members=members,errors=err,log=log,unique_requested=len(tickers),unique_prices=len(prices),seconds=time.perf_counter()-begin,holdings_seconds=holdings_seconds,price_seconds=price_seconds,calc_seconds=time.perf_counter()-t0)
+
+def multi_rank(tab,mode,ref,stockgroup,parent='両方'):
+    q=tab[tab.区分.eq(stockgroup)].copy(); p=ref+'線_'
+    if parent=='第2ステージのセクターのみ': q=q[q.セクター区分.eq(GROUP2)]
+    elif parent=='移行監視セクターのみ': q=q[q.セクター区分.eq(GROUP1)]
+    gap=pd.to_numeric(q[p+'RS20乖離'],errors='coerce'); active=q[p+'有効GC日'].notna(); age=q[p+'GC経過日']; safe=q.日足警戒.eq('なし（限定条件）'); slope=q[p+'RS20傾き5日'].gt(0)&q[p+'RS50傾き5日'].ge(0)
+    strength='対業種RS20%' if ref=='業種' else '対市場RS20%'; improve='業種RS改善pt' if ref=='業種' else 'RS改善5日pt'
+    if mode==MULTI_MODES[0]: q=q[active&age.between(0,RS_GC_RECENT)&gap.gt(0)&gap.le(RS_EXTEND)].copy(); key=p+'GC経過日'; asc=True
+    elif mode==MULTI_MODES[1]: q=q[active&gap.between(0,RS_TOUCH)&slope&safe&~q[p+'RS20反発イベント'].eq(True)].copy(); key=p+'RS20乖離'; asc=True
+    elif mode==MULTI_MODES[2]: q=q[q[p+'RS20反発イベント'].eq(True)&safe].copy(); key=strength; asc=False
+    elif mode==MULTI_MODES[3]: q=q[q[p+'規則的反発候補'].eq(True)&safe].copy(); key=strength; asc=False
+    elif mode==MULTI_MODES[4]: q=q[q[p+'価格反発同日確認'].eq('成立')&safe].copy(); key=strength; asc=False
+    elif mode==MULTI_MODES[5]: key=strength; asc=False
+    elif mode==MULTI_MODES[6]: key=improve; asc=False
+    elif mode==MULTI_MODES[7]: key='分析用比率%'; asc=False
+    else: key='概算寄与pt'; asc=False
+    q=q[q[key].notna()].sort_values([key,'ETF','銘柄'],ascending=[asc,True,True]).copy(); q['横断順位']=q[key].rank(method='min',ascending=asc).astype('Int64'); return q
+
+def mini_rs_figure(x,ref,days,title):
+    import plotly.graph_objects as go
+    p=ref+'線_'; y=x.tail(days); raw=y[p+'RSライン']; valid=raw.dropna()
+    if valid.empty: return None
+    scale=100/valid.iloc[0]; fig=go.Figure()
+    for k,n,c in [('RSライン','RSライン','#16835a'),('RS20平均','RS20','#2672bb'),('RS50平均','RS50','#cc8a17')]:
+        fig.add_trace(go.Scatter(x=y.index,y=y[p+k]*scale,name=n,mode='lines',line=dict(color=c,width=2),connectgaps=False))
+    for k,n,c,sym in [('GCイベント','GC','#8e44ad','diamond'),('DCイベント','DC','#c62828','x'),('RS20接触イベント','接触','#cc8a17','circle-open'),('RS20反発イベント','反発','#16835a','triangle-up')]:
+        mask=y[p+k].eq(True); yy=y[p+'RS20平均'] if k in ('GCイベント','DCイベント') else raw
+        if mask.any(): fig.add_trace(go.Scatter(x=y.index[mask],y=yy[mask]*scale,name=n,mode='markers',marker=dict(color=c,size=9,symbol=sym)))
+    fig.update_layout(template='plotly_white',height=290,title=dict(text=title,font=dict(size=13)),margin=dict(l=8,r=8,t=40,b=8),legend=dict(orientation='h',y=-.22,font=dict(size=10)),hovermode='x unified',yaxis_title='相対指数',xaxis=dict(tickformat='%m/%d')); return fig
+
+def multi_zip(o,r):
+    buf=io.BytesIO(); tables={'横断全銘柄':r['tab'],'セクター別集計':r['counts'],'失敗セクター':r['failures'],'価格取得エラー':r['errors'],'価格取得方式':r['log'],'処理時間':pd.DataFrame([{k:r[k] for k in ['seconds','holdings_seconds','price_seconds','calc_seconds','unique_requested','unique_prices']}])}
+    with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+        z.writestr('市場・全セクター.zip',report_zip(o))
+        for ref in ['業種','市場']:
+            for g,label in [(GROUP2,'A'),(GROUP1,'B')]:
+                for i,mode in enumerate(MULTI_MODES): tables[f'順位_{ref}_{label}_{i+1}']=multi_rank(r['tab'],mode,ref,g)
+        for n,df in tables.items(): z.writestr(n+'.csv',df.to_csv(index=False,na_rep='不明').encode('utf-8-sig'))
+        for t,m in r['members'].items():
+            z.writestr(f'構成一覧/{t}.csv',m['members'].to_csv(index=False,na_rep='不明').encode('utf-8-sig'))
+            if m['rawfile'] is not None and m['note']:
+                raw=m['rawfile']; ext='.xlsx' if raw.startswith(b'PK') else '.xls' if raw.startswith(b'\xd0\xcf') else '.bin'; z.writestr(f'公式原本/{t}'+ext,raw)
+        for t,v in r['scans'].items():
+            hist=pd.concat([x.reindex(columns=['Close']+[c for c in x if c.startswith(('市場線_','業種線_'))]).tail(252).rename_axis('日付').reset_index().assign(銘柄=k,ETF=t) for k,(x,w,sh) in v['info'].items()],ignore_index=True)
+            z.writestr(f'RS履歴/{t}.csv',hist.to_csv(index=False,na_rep='不明').encode('utf-8-sig'))
+        z.writestr('横断相談文.txt',multi_text(o,r)); z.writestr('ランキング定義.txt','\n'.join(f'{i+1}: {m}' for i,m in enumerate(MULTI_MODES))+'\nA/Bは個別株区分。ETF区分は別列。順位は対象の銘柄×ETFの組み合わせ内、同値同順位。保有比率は各ETF内の一覧値、比率基準が異なる場合あり。実寄与・資金流入ではない。')
+    return buf.getvalue()
+
+def multi_text(o,r):
+    lines=[f'【v{VERSION} 複数セクター横断】{o["market"]} {o["asof"].date()}',f'要求ETF {len(r["etfs"])} / 成功ETF {len(r["scans"])} / 固有価格要求 {r["unique_requested"]} / 分析組数 {len(r["tab"])} / {r["seconds"]:.2f}秒', '銘柄×ETFの組み合わせ。A/Bは個別株のステージ、ETFステージは別列。JPX候補は実保有ではない。']
+    for _,s in r['counts'].iterrows(): lines.append(f'{s.ETF} {s.セクター} | {s.セクター区分} | {s.成功数}/{s.要求数} | A {s.第2ステージ数} B {s.移行監視数} | {s.候補元} | {s.比率状態}')
+    for g in [GROUP2,GROUP1]:
+        for mode in MULTI_MODES[:4]:
+            q=multi_rank(r['tab'],mode,'業種',g); lines.append(f'{g} / {mode} / {len(q)}件')
+            for _,s in q.head(8).iterrows(): lines.append(f'{s.横断順位} {s.銘柄} {s.名称} {s.ETF} | {s.ステージ} | {s["業種線_RS状況"]} | GC {str(s["業種線_有効GC日"])[:10]} / {f(s["業種線_RS20乖離"],"%")} | 対業種20日 {f(s["対業種RS20%"],"%")}')
+    return '\n'.join(lines)
+
+def multi_ui(o,force):
+    import streamlit as st
+    st.header('③ 複数セクター横断・個別株RS探索')
+    elig=o['sectors']; elig=elig[elig.区分.isin([GROUP2,GROUP1])&elig.銘柄.isin(o['info'])]; names=elig.set_index('銘柄')
+    if elig.empty: st.info('A・Bのセクターなし'); return
+    st.caption('第2ステージ・移行監視セクターだけを探索。個別株もA/Bに分けます。株価は重複取得せず、ETFごとのRSを別々に計算。')
+    preset=st.radio('探索セクターの範囲',['A＋Bすべて','Aのみ','Bのみ','手動選択'],horizontal=True,key='multi_scope520'); options=elig.銘柄.tolist()
+    if preset=='手動選択': selected=st.multiselect('探索するセクター',options,default=options[:3],format_func=lambda t:f'{names.at[t,"名称"]}（{t}）',key='multi_manual520_'+o['market'])
+    else: selected=options if preset=='A＋Bすべて' else elig[elig.区分.eq(GROUP2 if preset=='Aのみ' else GROUP1)].銘柄.tolist()
+    limit=st.selectbox('各セクターの探索銘柄数',[10,20,40,80],index=1,key='multi_limit520'); st.write(f'{len(selected)}セクター × 最大{limit}銘柄 = 最大{len(selected)*limit}組（実際は構成数による）'); st.caption('公式保有比率上位を優先。取得失敗時はJPX分類候補。上限800組。初回取得・分析は時間が増えます。')
+    if st.button('複数セクターの個別株を一括探索',type='primary',disabled=not selected or len(selected)*limit>800,key='multi_run520'):
+        try:
+            with st.spinner('構成一覧・株価取得・RS判定中'): result=multi_scan(o,selected,limit,force)
+            st.session_state['multi520']=result; st.session_state.pop('multi_zip520',None)
+        except Exception as e: st.error('横断探索失敗。以前の結果は更新していません: '+str(e))
+    r=st.session_state.get('multi520')
+    if r is None: return
+    if r['etfs']!=selected or r['limit']!=limit: st.warning('表示は前回の横断探索結果です。設定変更は再実行後に反映します。')
+    tab=r['tab']; a,b,c,d=st.columns(4); a.metric('探索成功ETF',f'{len(r["scans"])}/{len(r["etfs"])}'); b.metric('分析成功組数',len(tab)); c.metric('個別A',int(tab.区分.eq(GROUP2).sum())); d.metric('個別B',int(tab.区分.eq(GROUP1).sum())); st.caption(f'{r["seconds"]:.2f}秒（描画除く）｜固有価格取得 {r["unique_prices"]}/{r["unique_requested"]}。同じ銘柄の複数ETF所属は別組として比較。')
+    if not r['failures'].empty: st.warning('一部ETF取得・分析失敗'); st.dataframe(r['failures'],hide_index=True)
+    with st.expander('セクター別の分析数・保有比率・取得状況',expanded=True): st.dataframe(r['counts'].reindex(columns=['ETF','セクター','セクター区分','候補総数','要求数','成功数','第2ステージ数','移行監視数','ステージ判定済比率','第2ステージ比率','移行監視比率','一覧日','比率基準','比率状態','注意','候補元']),hide_index=True,use_container_width=True)
+    ref=st.radio('RSの比較対象',['業種','市場'],horizontal=True,key='multi_ref520',format_func=lambda t:'所属セクターETFに対するRS' if t=='業種' else '市場指数に対するRS'); mode=st.selectbox('ランキングの目的',MULTI_MODES,index=5,key='multi_mode520'); parent=st.radio('ETFのステージで絞る',['両方','第2ステージのセクターのみ','移行監視セクターのみ'],horizontal=True,key='multi_parent520')
+    if mode==MULTI_MODES[0]: st.caption('直近30営業日の有効GC・RS20上側0〜3%。新しいGCから順に表示。購入順位ではありません。')
+    if mode==MULTI_MODES[1]: st.caption('上側0〜1%・RS20上昇・RS50横ばい以上・有効GC・日足警戒なし。当日RS反発は別枠。接近候補であり、実際の反発は未確認です。')
+    if mode in MULTI_MODES[2:5]: st.caption('反発・反復イベントは既存エンジンで個別Aのみ検出。個別Bは移行監視のため該当なしとなります。')
+    if mode in MULTI_MODES[7:]: st.caption('保有比率は各ETF内の参考値。分母・一覧日が異なり得るため実寄与の横断比較ではありません。欠損は除外。')
+    p=ref+'線_'; ranks={g:multi_rank(tab,mode,ref,g,parent) for g in [GROUP2,GROUP1]}
+    with st.expander('各研究条件の該当数（選択したRS比較対象・ETF区分）',expanded=True):
+        st.dataframe(pd.DataFrame([{'研究条件':mm,'個別A':len(multi_rank(tab,mm,ref,GROUP2,parent)),'個別B':len(multi_rank(tab,mm,ref,GROUP1,parent))} for mm in MULTI_MODES[:5]]),hide_index=True,use_container_width=True)
+    cols=['横断順位','セクター','セクター区分','銘柄','名称','ステージ',p+'RS状況',p+'有効GC日',p+'GC経過日',p+'RS20乖離',p+'RS20傾き5日',p+'RS50傾き5日',p+'RS20反発回数90日',p+'直近反発間隔',p+'規則的反発候補','対業種RS20%','対市場RS20%','対業種RS60%','対市場RS60%','業種RS改善pt','RS改善5日pt','分析用比率%','概算寄与pt','日足状況','日足警戒','次の確認']
+    for g,q in ranks.items():
+        st.subheader(('A 個別株・第2ステージ' if g==GROUP2 else 'B 個別株・移行監視')+f'：{len(q)}組'); st.dataframe(q.reindex(columns=cols),hide_index=True,use_container_width=True) if len(q) else st.info('該当なし（無理に候補を出しません）')
+    st.subheader('RS波形一覧：複数銘柄を見比べる')
+    g=st.radio('一覧表示する個別株',['A 第2ステージ','B 移行監視'],horizontal=True,key='multi_chartgroup520'); q=ranks[GROUP2 if g.startswith('A') else GROUP1]
+    if len(q):
+        days=st.selectbox('RS表示期間（営業日）',[60,120,252],index=1,key='multi_days520'); size=st.selectbox('1ページのグラフ数',[4,8,12,20],index=1,key='multi_size520'); npage=(len(q)+size-1)//size; page=st.selectbox('グラフページ',list(range(1,npage+1)),key='multi_page520'); nc=st.radio('グラフの列数',['1列（スマホ）','2列（PC）'],horizontal=True,key='multi_cols520'); cols_ui=st.columns(1 if nc.startswith('1') else 2)
+        st.caption('紫◇=GC、赤×=DC、橙○=接触、緑△=RS反発。各グラフのRS初値を100に換算し、縦軸は銘柄ごとに異なります。')
+        for i,(_,row) in enumerate(q.iloc[(page-1)*size:page*size].iterrows()):
+            x=r['scans'][row.ETF]['info'][row.銘柄][0]; fig=mini_rs_figure(x,ref,days,f'{row.横断順位}位 {row.名称} ({row.銘柄}) ｜ {row.セクター}'); col=cols_ui[i%len(cols_ui)]
+            with col:
+                st.write(f'**{row.ステージ}** ／ {row[p+"RS状況"]}'); st.caption(f'GC {str(row[p+"有効GC日"])[:10] if pd.notna(row[p+"有効GC日"]) else "なし"} ｜ {f(row[p+"GC経過日"],"日",0)}経過 ｜ RS20乖離 {f(row[p+"RS20乖離"],"%")} ｜ 反発 {f(row[p+"RS20反発回数90日"],n=0)}回')
+                if fig is not None: st.plotly_chart(fig,use_container_width=True,key=f'multi_chart520_{row.ETF}_{row.銘柄}')
+                else: st.info('RS履歴不足')
+                st.caption(f'日足：{row.日足状況} ／ 次の確認：{row.次の確認}')
+    else: st.info('このランキングにはグラフ対象がありません。強さなど別の目的を選択できます。')
+    if st.button('横断相談ZIPを作成',key='multi_makezip520'):
+        st.session_state['multi_zip520']=(id(r),multi_zip(o,r))
+    saved=st.session_state.get('multi_zip520')
+    if saved is not None and saved[0]==id(r): st.download_button('複数セクター横断・相談ZIP保存',saved[1],f'stage520_multi_{o["market"]}_{o["asof"].date()}.zip',on_click='ignore')
+    with st.expander('横断相談文をコピー'): st.code(multi_text(o,r),language=None)
+
 def app():
     import streamlit as st
     import plotly.graph_objects as go
@@ -595,9 +730,9 @@ def app():
     if run:
         try:
             with st.spinner('市場・全セクターを分析中'): o=overview(market,years,force)
-            st.session_state['overview511']=o; st.session_state.pop('members511',None)
+            st.session_state['overview520']=o; st.session_state.pop('members520',None); st.session_state.pop('multi520',None); st.session_state.pop('multi_zip520',None)
         except Exception as e: st.error('市場分析失敗。以前の結果は更新していません。 '+str(e))
-    o=st.session_state.get('overview511')
+    o=st.session_state.get('overview520')
     if not o: st.info('左の「市場・全セクターを確認」を押してください。'); return
     if (market,years)!=(o['market'],o['years']): st.warning('設定変更後は再実行してください。以下は前回の結果です。')
     st.caption(f'{o["market"]} ｜ 日足基準日 {o["asof"].date()} ｜ 市場・全セクター処理 {o["seconds"]:.2f}秒（描画除く）')
@@ -631,9 +766,10 @@ def app():
         recent=part[part['市場線_有効GC日'].notna()&part['市場線_GC経過日'].between(0,RS_GC_RECENT)&part['市場線_RS20乖離'].gt(0)]
         st.write('**'+group+'・直近GC後RS20上：** '+('、'.join(recent.名称) if len(recent) else '該当なし'))
     st.dataframe(eligible_now.reindex(columns=cols),hide_index=True,use_container_width=True)
-    st.download_button('市場・全セクター相談ZIP（個別探索不要）',report_zip(o),f'stage511_market_{o["market"]}_{o["asof"].date()}.zip',on_click='ignore')
+    st.download_button('市場・全セクター相談ZIP（個別探索不要）',report_zip(o),f'stage520_market_{o["market"]}_{o["asof"].date()}.zip',on_click='ignore')
     with st.expander('相談文をコピー（市場・全セクター）'): st.code(summary_text(o),language=None)
-    st.header('③ セクターの特徴を詳しく確認')
+    multi_ui(o,force)
+    st.header('④ セクターの特徴を詳しく確認（単独ETF）')
     eligible=sec[sec.区分.isin([GROUP2,GROUP1])&sec.銘柄.isin(o['info'])]
     if eligible.empty: st.info('第2ステージ・移行監視に該当するセクターがありません。無理に個別探索はしません。'); return
     options=eligible.銘柄.tolist(); name=sec.set_index('銘柄').名称.to_dict()
@@ -667,7 +803,7 @@ def app():
     with st.expander('日足・RS・判定数値'):
         chart(x.tail(100),[(f'{n}日線',x[f'MA{n}'].tail(100),color) for n,color in [(10,'#8e44ad'),(20,'#2672bb'),(50,'#cc8a17'),(200,'#222222')]],'日足：押し目の位置')
         st.line_chart(x[['市場RS20','市場RS60']].tail(100)); st.dataframe(row.to_frame('値').astype(str),use_container_width=True)
-    st.header('④ 選択ETF内部を確認（必要なときだけ）')
+    st.header('⑤ 選択ETF内部を確認（必要なときだけ）')
     st.caption('公式保有比率を優先。失敗時はJPX代表銘柄で分析し、保有比率は推測しません。')
     if o['market']=='日本株': st.markdown('[NEXT FUNDS公式組入一覧]('+NOMURA_PAGE+')')
     upload=st.file_uploader('公式組入Excel／JPX一覧（必要な場合だけ）',type=['xlsx','xls','csv'],key='upload5_'+etf)
@@ -676,9 +812,9 @@ def app():
     if st.button('選択ETFの内部・個別株を分析',type='primary'):
         try:
             with st.spinner('構成一覧・個別株を取得し分析中'): r=scan_members(o,etf,limit,force,upload.getvalue() if upload else None)
-            st.session_state['members511']=r
+            st.session_state['members520']=r
         except Exception as e: st.error('内部分析失敗。市場結果は維持します。 '+str(e))
-    r=st.session_state.get('members511')
+    r=st.session_state.get('members520')
     if not r or r['etf']!=etf: return
     if limit!=r['breadth']['要求数'] and limit<r['breadth']['候補総数']: st.caption('銘柄数変更は再実行後に反映。')
     br=r['breadth']; tab=r['tab']; st.caption(f'内部分析 {r["seconds"]:.2f}秒 ｜ {br["成功数"]}/{br["要求数"]}銘柄成功 ｜ 候補総数 {br["候補総数"]}')
@@ -688,7 +824,7 @@ def app():
     a,b,c=st.columns(3); a.metric('ステージ判定済比率',f(br['ステージ判定済比率'],'%')); b.metric('第2ステージ比率',f(br['第2ステージ比率'],'%')); c.metric('移行監視比率',f(br['移行監視比率'],'%'))
     st.caption('分析できた銘柄の一覧記載比率合計。全ETFへの外挿なし。加重騰落・寄与は一覧比率×過去騰落の参考で、実際の資金流入ではありません。')
     with st.expander('ETF内部の集計・保有一覧'): st.dataframe(pd.DataFrame([br]),hide_index=True); st.dataframe(r['m']['members'],hide_index=True)
-    st.header('⑤ 個別株の確認')
+    st.header('⑥ 個別株の確認')
     group=st.radio('対象',['第2ステージ','移行監視','両方','全候補（参考）'],index=2,horizontal=True); q=tab[tab.区分.eq(GROUP2)] if group=='第2ステージ' else tab[tab.区分.eq(GROUP1)] if group=='移行監視' else tab[tab.区分.isin([GROUP2,GROUP1])] if group=='両方' else tab
     sort=st.radio('ランキング',['強さ','改善','保有比率','押し目接近','反発確認','RS20/50 GC','RS20押し目','RS20反発','RS20反復','概算寄与'],horizontal=True)
     if sort=='押し目接近':
@@ -721,7 +857,7 @@ def app():
         with st.expander('個別株チャート・詳細値'):
             chart(dw.tail(80),[('30週線',dh.MA30.tail(80),'#cc8a17')],'個別週足'); chart(dx.tail(100),[(f'{n}日線',dx[f'MA{n}'].tail(100),color) for n,color in [(10,'#8e44ad'),(20,'#2672bb'),(50,'#cc8a17'),(200,'#222222')]],'個別日足'); st.dataframe(z.to_frame('値').astype(str))
     else: st.info('条件に合う銘柄なし。無理に候補を表示しません。')
-    st.download_button('市場＋セクター＋個別株の相談ZIP',report_zip(o,r,detail),f'stage511_{etf}_{o["asof"].date()}.zip',on_click='ignore')
+    st.download_button('市場＋セクター＋個別株の相談ZIP',report_zip(o,r,detail),f'stage520_{etf}_{o["asof"].date()}.zip',on_click='ignore')
     with st.expander('相談文をコピー'): st.code(summary_text(o,r),language=None)
 
 if __name__=='__main__': app()
