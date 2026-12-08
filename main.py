@@ -1,4 +1,4 @@
-"""v6.4.0 Stage 2 daily dashboard and independent research."""
+"""v6.5.0 Stage 2 daily dashboard and independent research."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='6.4.0'
+VERSION='6.5.0'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -942,6 +942,9 @@ def report(o,r=None,study=None):
             if 'aux' in r:
                 csv('上昇段階別集計.csv',r['tab'].groupby('上昇段階').銘柄.agg(分析件数='size',銘柄数='nunique').reindex(PHASES,fill_value=0).reset_index()); csv('補助指標日足252日.csv',aux_history(r))
                 for phase in PHASES:csv('上昇段階/'+phase.replace('・','_')+'.csv',phase_rank(r['tab'],phase))
+                cs,ci,_,_=cmf_tables(o,r); csv('CMF探索/セクター.csv',cs); csv('CMF探索/個別全銘柄.csv',ci)
+                if len(ci):csv('CMF探索/段階別集計.csv',ci.groupby('CMF段階').size().reindex(CMF_PHASES,fill_value=0).rename('所属別件数').reset_index())
+                z.writestr('CMF探索/判定定義.txt',CMF_RULES)
                 z.writestr('補助指標定義.txt','OBV/A-Dの5・20日変化%は同期間の増減合計÷出来高合計×100（累積値の騰落率ではない）。CMF20はA/Dの20日増減÷20日出来高。MFI14は典型価格×出来高による14日比率。欠損は不明。累積値は有効日の合計、グラフは表示開始を0とする。実資金流入額ではない。分類・補助指標は研究用、既存候補・過去研究条件に不使用。日足は最新252営業日のみ。')
             csv('ETF内部.csv',r['counts']); csv('取得エラー.csv',r['errors']); csv('分析失敗.csv',r['failures']); csv('取得方式.csv',r['log'])
             for s in [*SIGNALS,'市場・業種条件待ち','第2ステージ監視','移行監視','警戒・対象外']: csv('ランキング/'+s+'.csv',rank_rows(r['tab'],s))
@@ -1011,7 +1014,7 @@ def research_screen(st):
     with st.expander('市場・セクターの実チャート'):
         t=st.selectbox('表示するETF',list(o['info']),format_func=lambda t:t+' '+(US if market=='米国株' else JP).get(t,'市場'))
         charts(st,*o['info'][t],t)
-    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage640_market_{market}_{o["asof"].date()}.zip')
+    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage650_market_{market}_{o["asof"].date()}.zip')
     st.subheader('3. 個別銘柄をまとめて確認')
     eligible=sec.loc[sec.週足区分.isin([GROUP2,GROUP1]),'銘柄'].tolist(); names=sec.set_index('銘柄').名称.to_dict()
     research_all=st.checkbox('全セクター探索：現在の対象外セクターも含める',value=True)
@@ -1110,7 +1113,7 @@ def research_screen(st):
         st.warning('研究結果から自動で条件を変更しません。少数例、前後半の違い、銘柄の偏りを確認してください。')
     if 'research_zip' not in st.session_state:
         st.session_state.research_zip=report(o,r,study)
-    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage640_{market}_{o["asof"].date()}.zip')
+    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage650_{market}_{o["asof"].date()}.zip')
 
 # Daily screen: independent state and execution path; does not run the historical study.
 DAILY_LIMIT=20  # acquisition per sector, independent of display count
@@ -1298,6 +1301,129 @@ def sector_screen(st,o,r):
     st.download_button('セクター比較データCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'sectors_{market}_{o["asof"].date()}_RS{n}.csv',mime='text/csv',key='sector_download640_'+market)
 
 
+# v6.5.0: CMF recovery research only. No changes to existing trading masks.
+CMF_PHASES=['1 売り圧力継続','2 売り圧力減少','3 ゼロ接近','4 プラス転換直後','5 プラス継続（転換後）','その他・方向確認','判定保留']
+CMF_RULES='CMF20の研究用暫定条件：5営業日差+0.03以上を改善、-0.05〜0をゼロ接近、前日<=0から当日>0をゼロ上抜け。連続プラス1〜2日を転換直後、3〜20日をプラス継続（直近の上抜けを確認できる場合）。直近20日のマイナス日数と、上抜け前20日のマイナス日数を別記。10日以上のマイナスを長期売り優勢の参考目安とする。欠損は補完しない。CMFとA/D20は同じ計算情報。CMFは実資金流入額ではない。価格・出来高品質の警告を維持し、既存の購入候補・過去研究条件は変更しない。'
+
+def cmf_snapshot(d,asof):
+    # Index is the existing aligned exchange-session index, not dropna-compressed.
+    x=d.sort_index().loc[:pd.Timestamp(asof)]
+    c=pd.to_numeric(x.get('CMF20',pd.Series(index=x.index,dtype=float)),errors='coerce').replace([np.inf,-np.inf],np.nan)
+    now=c.iloc[-1] if len(c) else np.nan
+    out={'CMF段階':CMF_PHASES[-1],'CMF20':now,'CMF20_5日差':np.nan,'直近20日マイナス日数':np.nan,'直近20日最小CMF':np.nan,'連続プラス日数':np.nan,'最新ゼロ上抜け日':'','上抜けから営業日':np.nan,'上抜け前20日マイナス日数':np.nan,'直近20日上抜け回数':np.nan,'長期売りから改善':'不明','判定理由':'最新日またはCMF履歴不足'}
+    if not len(c) or c.index[-1]!=pd.Timestamp(asof) or len(c)<20 or not c.tail(20).notna().all():return out
+    recent=c.tail(20); diff=now-c.iloc[-6]; neg=int(recent.lt(0).sum()); cross=c.gt(0)&c.shift(1).le(0)&c.shift(1).notna(); hits=np.flatnonzero(cross.to_numpy()); streak=0
+    for v in c.iloc[::-1]:
+        if not np.isfinite(v) or v<=0:break
+        streak+=1
+    out.update({'CMF20_5日差':diff,'直近20日マイナス日数':neg,'直近20日最小CMF':recent.min(),'連続プラス日数':streak,'直近20日上抜け回数':int(cross.tail(20).sum())})
+    age=np.nan; pre=np.nan
+    if len(hits):
+        i=int(hits[-1]); age=len(c)-1-i; prior=c.iloc[max(0,i-20):i]
+        if len(prior)==20 and prior.notna().all():pre=int(prior.lt(0).sum())
+        out.update({'最新ゼロ上抜け日':str(c.index[i].date()),'上抜けから営業日':age,'上抜け前20日マイナス日数':pre})
+    # A historic cross is not a current positive episode after an intervening gap.
+    active=streak>0 and np.isfinite(age) and age==streak-1 and age<20
+    if active:
+        phase=CMF_PHASES[3 if streak<=2 else 4]; reason=f'ゼロ上抜け後、{streak}営業日連続プラス'
+        long=pre
+    elif now<=0 and diff>=.03:
+        phase=CMF_PHASES[2 if now>=-.05 else 1]; reason='5営業日前より0.03以上改善'+('し、ゼロに接近' if now>=-.05 else 'したが、まだマイナス');long=neg
+    elif now<=-.10:
+        phase=CMF_PHASES[0];reason='CMFが-0.10以下で、5日改善条件は未成立';long=np.nan
+    else:
+        phase=CMF_PHASES[5];reason='最近の上抜け・改善条件なし（既存のプラス継続や横ばいを含む）';long=np.nan
+    out.update({'CMF段階':phase,'判定理由':reason,'長期売りから改善':('はい' if long>=10 else 'いいえ') if np.isfinite(long) else '不明'})
+    return out
+
+def cmf_scan(tab,histories,asof,sector=False):
+    rows=[]
+    keep=['銘柄','名称','ETF','セクター','ステージ','上昇段階','形状シグナル','終値','30週線','30週線4週変化%','週抵抗線','対市場63日RS%','対業種63日RS%','市場条件','業種条件','警戒','価格品質区分','価格品質','直近20日出来高不足','保有比率%','出来高比']
+    for _,row in tab.iterrows():
+        t=row['銘柄']; key=t if sector else (row['ETF'],t); h=histories.get(key,pd.DataFrame()); h=h.loc[:pd.Timestamp(asof)]
+        q={k:row.get(k,np.nan) for k in keep}; q['ETF']=t if sector else q['ETF']; q['セクター']=row['名称'] if sector else q['セクター']; q['基準日']=str(pd.Timestamp(asof).date())
+        q.update(cmf_snapshot(h,asof)); q['CMF品質']='基本検査済（独立照合なし）'
+        if row.get('価格品質区分')=='判定保留' or q['CMF段階']==CMF_PHASES[-1] or num(row.get('直近20日出来高不足'))>0:
+            q['CMF段階']=CMF_PHASES[-1]; q['CMF品質']='判定保留';q['判定理由']='最新CMF・出来高・既存品質のいずれかが判定不足'
+        elif not str(row.get('価格品質区分','')).startswith('基本検査済'):
+            q['CMF品質']='要確認（参考）'
+        def val(k):return num(h[k].iloc[-1]) if len(h) and k in h else np.nan
+        q['OBV20日変化%']=val('OBV20日変化%');q['MFI14']=val('MFI14');q['A/D20日変化%']=val('A/D20日変化%')
+        rskey='対市場63日RS%' if sector else '市場63'; rs=pd.to_numeric(h.get(rskey,pd.Series(index=h.index,dtype=float)),errors='coerce'); q['RS63の5日差pt']=rs.iloc[-1]-rs.iloc[-6] if len(rs)>=6 and rs.tail(6).notna().all() else np.nan
+        p=pd.to_numeric(h.get('Close',pd.Series(index=h.index,dtype=float)),errors='coerce');q['株価5日%']=(p.iloc[-1]/p.iloc[-6]-1)*100 if len(p)>=6 and p.tail(6).gt(0).all() else np.nan
+        v=pd.to_numeric(h.get('Volume',pd.Series(index=h.index,dtype=float)),errors='coerce').tail(20);q['最大1日出来高比率%']=100*v.max()/v.sum() if len(v)==20 and v.ge(0).all() and v.sum()>0 else np.nan
+        close=num(q['終値']); resistance=num(q['週抵抗線']);q['週抵抗線まで%']=(resistance/close-1)*100 if close>0 and resistance>0 else np.nan
+        ob=q['OBV20日変化%']; rd=q['RS63の5日差pt'];q['OBV・RS確認']='両方プラス' if ob>0 and rd>0 else '不明' if not all(np.isfinite([ob,rd])) else '条件不足'
+        rows.append(q)
+    return pd.DataFrame(rows)
+
+def cmf_tables(o,r,sector_data=None):
+    sd,sh=sector_data if sector_data is not None else sector_diagnostics(o,r)
+    ss=cmf_scan(sd,sh,o['asof'],True)
+    # Join existing indicator histories with prices and relative-strength series; no new requests.
+    hist={k:r['info'][k][0][['Close','Volume','市場63']].join(d) for k,d in r.get('aux',{}).items() if k in r['info']}
+    stocks=cmf_scan(r['tab'],hist,o['asof'])
+    return ss,stocks,sh,hist
+
+CMF_VIEW=['銘柄','名称','セクター','CMF段階','CMF20','CMF20_5日差','直近20日マイナス日数','最新ゼロ上抜け日','連続プラス日数','上抜け前20日マイナス日数','長期売りから改善','OBV20日変化%','RS63の5日差pt','対市場63日RS%','対業種63日RS%','株価5日%','週抵抗線まで%','ステージ','上昇段階','OBV・RS確認','CMF品質','市場条件','業種条件','警戒']
+
+def cmf_sorted(q,sort='CMF改善幅順'):
+    if q.empty:return q.copy()
+    col={'CMF改善幅順':'CMF20_5日差','市場に対する強さ順':'対市場63日RS%','ゼロ上抜けが新しい順':'上抜けから営業日'}[sort]
+    return q.sort_values([col,'銘柄','ETF'],ascending=[sort=='ゼロ上抜けが新しい順',True,True],na_position='last',kind='stable')
+
+def cmf_screen(st,o,r):
+    import plotly.graph_objects as go
+    st.subheader('2-2. CMF自動探索｜売り圧力から買い圧力への変化')
+    st.caption('日常確認で取得した全セクター・個別株を自動探索します。追加の株価取得は不要です。購入条件ではありません。')
+    ss,stocks,sh,hist=cmf_tables(o,r); market=o['market']; day=o['asof'].date()
+    if o['market_row'].get('価格品質区分') in ['要確認','判定保留']:st.warning('市場ETFの価格品質に注意：対市場RSは参考値です。')
+    with st.expander('初心者向け：5段階の判定条件・注意'):
+        st.write(CMF_RULES);st.write('プラス継続はCMFだけの分類です。OBVと中期RSの改善は別に確認します。株価下落中でもCMFは改善する場合があります。出来高が少ない日や大きな出来高の日が20日窓から外れる影響に注意してください。')
+    for label,tab in [('セクターETF',ss),('個別株（所属別）',stocks)]:
+        st.markdown('**'+label+'の段階別件数**')
+        if tab.empty:st.info('データなし');continue
+        display(st,tab.groupby('CMF段階').size().reindex(CMF_PHASES,fill_value=0).rename('件数').reset_index())
+    kind=st.radio('探索対象',['個別株','セクターETF'],horizontal=True,key='cmf_kind650'); base=stocks if kind=='個別株' else ss
+    if base.empty:st.info('探索できるデータがありません。');return
+    scope=st.selectbox('CMF探索のセクター範囲',['全セクター']+sorted(base['セクター'].dropna().unique()),key='cmf_scope650_'+kind)
+    q=base if scope=='全セクター' else base[base['セクター'].eq(scope)]
+    phases=st.multiselect('探索するCMF段階',CMF_PHASES,default=CMF_PHASES[1:5],key='cmf_phases650_'+kind)
+    q=q[q['CMF段階'].isin(phases)]
+    if st.checkbox('長期マイナスからの改善だけ（20日中10日以上）',False,key='cmf_long650_'+kind):q=q[q['長期売りから改善'].eq('はい')]
+    if st.checkbox('OBVがプラス・63日RSも5日前より改善したものだけ',False,key='cmf_ob650_'+kind):q=q[q['OBV・RS確認'].eq('両方プラス')]
+    if not st.checkbox('品質要確認・判定保留も表示（参考・順位なし）',False,key='cmf_quality650_'+kind):q=q[q['CMF品質'].str.startswith('基本検査済')]
+    if kind=='個別株' and st.checkbox('第2ステージ・移行監視だけ',False,key='cmf_stage650'):q=q[q['上昇段階'].isin(PHASES[:4]+[PHASES[5],PHASES[6]])]
+    sort=st.selectbox('並べ替え',['CMF改善幅順','市場に対する強さ順','ゼロ上抜けが新しい順'],key='cmf_sort650');limit=st.selectbox('表示件数',[10,20,30,50,100],index=1,key='cmf_limit650');q=cmf_sorted(q,sort)
+    if kind=='個別株' and scope=='全セクター':q=q.drop_duplicates('銘柄')
+    good=q[q['CMF品質'].str.startswith('基本検査済')]; bad=q[~q['CMF品質'].str.startswith('基本検査済')];q=pd.concat([good,bad]).copy();q.insert(0,'順位',pd.array(list(range(1,len(good)+1))+[pd.NA]*len(bad),dtype='Int64'))
+    st.write(f'条件該当 {len(q)}件／表示上限 {limit}件。順位は選択した指標順で、上昇確率ではありません。');view=q.head(limit)
+    display(st,view,['順位']+CMF_VIEW)
+    st.download_button('CMF探索結果CSVを保存（全該当）',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'CMF650_{market}_{day}_{kind}.csv',mime='text/csv',key='cmf_csv650')
+    if view.empty:st.info('該当なし。段階や絞り込み条件を変更してください。');return
+    keys=[row.銘柄 if kind=='セクターETF' else (row.ETF,row.銘柄) for _,row in view.iterrows()];labels={k:f'{row.銘柄} {row.名称}' for k,(_,row) in zip(keys,view.iterrows())};histories=sh if kind=='セクターETF' else hist
+    available=[k for k in keys if k in histories];days=st.selectbox('CMFグラフの表示期間（営業日）',[20,60,120,252],index=1,key='cmf_days650')
+    if available:
+        choices=st.multiselect('CMFを比較する銘柄（最大6）',available,default=available[:3],format_func=lambda k:labels[k],key='cmf_compare650_'+kind+'_'+str(scope)+'_'+hashlib.sha256(repr(available).encode()).hexdigest()[:16])
+        if len(choices)>6:st.warning('先頭6銘柄を表示します。')
+        fig=go.Figure()
+        for k in choices[:6]:
+            h=histories[k].tail(days);fig.add_trace(go.Scatter(x=h.index,y=h.CMF20,name=labels[k],connectgaps=False));cross=h.CMF20.gt(0)&histories[k].CMF20.shift(1).reindex(h.index).le(0);fig.add_trace(go.Scatter(x=h.index[cross],y=h.CMF20[cross],mode='markers',marker=dict(size=9,symbol='triangle-up'),name=labels[k]+' ゼロ上抜け',showlegend=False))
+        for y in [-.05,0,.05]:fig.add_hline(y=y,line_dash='solid' if y==0 else 'dot',line_color='#555555' if y==0 else '#bbbbbb')
+        fig.update_layout(template='plotly_white',height=400,title='CMF20比較（▲＝ゼロ上抜け）',hovermode='x unified',margin=dict(l=10,r=10,t=55,b=30),legend=dict(orientation='h'))
+        if choices:st.plotly_chart(fig,use_container_width=True,key='cmf_chart650')
+        chosen=st.selectbox('詳しく確認する銘柄',available,format_func=lambda k:labels[k],key='cmf_detail650_'+kind+'_'+str(scope)+'_'+hashlib.sha256(repr(available).encode()).hexdigest()[:16])
+        row=view.iloc[keys.index(chosen)];st.write(f'{row["名称"]}：{row["判定理由"]}。OBV・RS確認は「{row["OBV・RS確認"]}」。週足判定は「{row["ステージ"]}」。市場条件：{row["市場条件"]}、業種条件：{row["業種条件"]}。')
+        if num(row.get('最大1日出来高比率%'))>=30:st.warning('直近20日出来高の30%以上が1日に集中しています。CMFの急変は計算窓の影響にも注意。')
+        display(st,pd.DataFrame([row]),['CMF品質','価格品質','終値','週抵抗線','週抵抗線まで%','直近20日最小CMF','直近20日上抜け回数','最大1日出来高比率%','出来高比','MFI14','株価5日%'])
+        if kind=='個別株':st.plotly_chart(aux_figure(r['info'][chosen][0],r['aux'][chosen],labels[chosen],days),use_container_width=True,key='cmf_detail_graph650')
+        else:st.plotly_chart(sector_detail_chart(o['info'][chosen][0],sh[chosen],days,labels[chosen]),use_container_width=True,key='cmf_detail_graph650')
+    st.markdown('**相談用コピー（右上のコピーアイコン）**')
+    lines=[f'【v{VERSION} CMF自動探索相談】{market}｜{day}｜{kind}｜{scope}｜該当{len(q)}件（上位{min(len(view),20)}件を掲載）','研究用。市場・業種条件・品質を考慮して、CMF転換と第2ステージを比較してください。']
+    for _,row in view.head(20).iterrows():lines.append('｜'.join(str(row.get(k,'')) for k in ['銘柄','名称','CMF段階','ステージ','CMF品質'])+f'｜CMF {num(row.CMF20):+.3f}｜5日差 {num(row.CMF20_5日差):+.3f}｜RS63 {num(row["対市場63日RS%"]):+.2f}%｜OBV20 {num(row["OBV20日変化%"]):+.2f}%｜上抜け {row["最新ゼロ上抜け日"]}｜市場 {row["市場条件"]}｜業種 {row["業種条件"]}')
+    st.code('\n'.join(lines),language=None)
+
+
 def daily_screen(st):
     st.header('日常確認｜初心者向け')
     st.caption('研究用とは別画面です。市場と全セクターを一度に取得し、相対強さの上位20〜100銘柄とグラフを表示します。')
@@ -1341,12 +1467,12 @@ def daily_screen(st):
             import scipy
             st.caption('SciPy：'+str(scipy.__version__)+'（価格再取得補正用）')
         except Exception:
-            st.warning('SciPyを読み込めません。requirements.txtもv6.4.0に更新してください。')
+            st.warning('SciPyを読み込めません。v6.4.0で使用していたrequirements.txtの依存関係を確認してください。')
         try:
             import sklearn
             st.caption('scikit-learn：'+str(sklearn.__version__)+'（価格再取得補正用）')
         except Exception:
-            st.warning('scikit-learnを読み込めません。requirements.txtもv6.4.0に更新してください。')
+            st.warning('scikit-learnを読み込めません。v6.4.0で使用していたrequirements.txtの依存関係を確認してください。')
         if o.get('official_audit'):
             display(st,pd.DataFrame([{'銘柄':t,**{k:v for k,v in a.items() if k not in ('raw','比較')}} for t,a in o['official_audit'].items()]))
         st.caption('再取得確認は同一提供元からの改善データ採用を意味します。再取得失敗・未採用は要確認。暫定分割補正の銘柄は順位を参考値として扱います。')
@@ -1354,6 +1480,7 @@ def daily_screen(st):
         display(st,r['counts'],['ETF','セクター','公式一覧解析','一覧日','一覧鮮度','候補総数','比率基準','注意'])
         display(st,tab[tab['価格品質区分'].isin(['要確認','判定保留'])],['銘柄','名称','価格品質区分','価格品質','未解決急変','直近200日不足','直近20日出来高不足'])
     sector_screen(st,o,r)
+    cmf_screen(st,o,r)
     st.subheader(f'3. 個別株 上位{rank_count}銘柄')
     st.caption('各セクターの構成候補上位20銘柄を比較し、対市場63日RS（約3か月）順に表示。上位でも下降・過熱の場合があります。判定保留は通常順位から除外します。1セクターだけを選んだ場合は最大20銘柄です。')
     sectors=['全セクター']+r['counts'].ETF.tolist(); labels=r['counts'].set_index('ETF').セクター.to_dict()
@@ -1388,10 +1515,10 @@ def daily_screen(st):
         st.caption('赤＝陽線、緑＝陰線。グラフを切り替えても株価の再取得はしません。初期表示は4銘柄です。ランキング件数・グラフ数・ページは別々に変更できます。')
     with st.expander('取得状況・データ不足・構成銘柄の出典'):
         display(st,r['counts']); display(st,r['failures']); display(st,r['errors']); display(st,o['errors'])
-    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily640_{market}_{day}_top{rank_count}_n{len(q)}.csv',mime='text/csv',key='daily_csv640')
+    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily650_{market}_{day}_top{rank_count}_n{len(q)}.csv',mime='text/csv',key='daily_csv640')
     if st.button('日常確認の相談ZIPを準備（研究なし）',key='daily_prepare640'):
         with st.spinner('ZIPを作成中'):st.session_state.daily_zip640=report(o,r)
-    if 'daily_zip640' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip640,file_name=f'daily640_{market}_{day}.zip',key='daily_download640')
+    if 'daily_zip640' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip640,file_name=f'daily650_{market}_{day}.zip',key='daily_download640')
 
 def app():
     import streamlit as st
