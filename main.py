@@ -1,4 +1,4 @@
-"""v6.5.0 Stage 2 daily dashboard and independent research."""
+"""v6.6.0 Stage 2 daily dashboard and independent research."""
 from __future__ import annotations
 import hashlib, io, json, re, time, unicodedata, zipfile
 from pathlib import Path
@@ -6,7 +6,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='6.5.0'
+VERSION='6.6.0'
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -922,6 +922,7 @@ def report(o,r=None,study=None):
     with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
         def csv(name,d): z.writestr(name,d.to_csv(index=False).encode('utf-8-sig'))
         csv('市場.csv',pd.DataFrame([o['market_row']]));
+        ws660,wi660=weekly_price_tables(o,r); csv('週足重要価格/市場セクター.csv',ws660); csv('週足重要価格/個別株.csv',wi660); z.writestr('週足重要価格/判定定義.txt',WEEKLY_RULES)
         for t,a in o.get('official_audit',{}).items():
             if 'raw' in a:z.writestr('品質確認/公式価格応答/'+t+'.bin',a['raw'])
             if '比較' in a:csv('品質確認/公式価格照合/'+t+'.csv',a['比較'])
@@ -1014,7 +1015,7 @@ def research_screen(st):
     with st.expander('市場・セクターの実チャート'):
         t=st.selectbox('表示するETF',list(o['info']),format_func=lambda t:t+' '+(US if market=='米国株' else JP).get(t,'市場'))
         charts(st,*o['info'][t],t)
-    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage650_market_{market}_{o["asof"].date()}.zip')
+    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage660_market_{market}_{o["asof"].date()}.zip')
     st.subheader('3. 個別銘柄をまとめて確認')
     eligible=sec.loc[sec.週足区分.isin([GROUP2,GROUP1]),'銘柄'].tolist(); names=sec.set_index('銘柄').名称.to_dict()
     research_all=st.checkbox('全セクター探索：現在の対象外セクターも含める',value=True)
@@ -1057,6 +1058,7 @@ def research_screen(st):
         days=st.selectbox('グラフ期間（営業日）',[60,120,252],index=1,key='auxdays620')
         st.plotly_chart(aux_figure(r['info'][chosen][0],r['aux'][chosen],chosen[1],days),use_container_width=True,key='auxdetail620')
         st.caption('赤＝陽線、緑＝陰線。欠損日は線の切れ目。OBV・A/Dは有効データの累積、表示期間の最初の有効値を0に換算。実際の資金流入額ではありません。')
+        weekly_price_panel(st,o,r['info'][chosen],detail,'week660_research')
         with st.expander('従来の週足・日足・出来高グラフ'):charts(st,*r['info'][chosen],chosen[1],days)
         with st.expander('数値とデータ品質'):display(st,pd.DataFrame({'項目':detail.index,'値':detail.values}))
         if st.checkbox('同じ分類の複数銘柄グラフを表示',key='gallery620'):
@@ -1113,7 +1115,7 @@ def research_screen(st):
         st.warning('研究結果から自動で条件を変更しません。少数例、前後半の違い、銘柄の偏りを確認してください。')
     if 'research_zip' not in st.session_state:
         st.session_state.research_zip=report(o,r,study)
-    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage650_{market}_{o["asof"].date()}.zip')
+    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage660_{market}_{o["asof"].date()}.zip')
 
 # Daily screen: independent state and execution path; does not run the historical study.
 DAILY_LIMIT=20  # acquisition per sector, independent of display count
@@ -1399,7 +1401,7 @@ def cmf_screen(st,o,r):
     good=q[q['CMF品質'].str.startswith('基本検査済')]; bad=q[~q['CMF品質'].str.startswith('基本検査済')];q=pd.concat([good,bad]).copy();q.insert(0,'順位',pd.array(list(range(1,len(good)+1))+[pd.NA]*len(bad),dtype='Int64'))
     st.write(f'条件該当 {len(q)}件／表示上限 {limit}件。順位は選択した指標順で、上昇確率ではありません。');view=q.head(limit)
     display(st,view,['順位']+CMF_VIEW)
-    st.download_button('CMF探索結果CSVを保存（全該当）',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'CMF650_{market}_{day}_{kind}.csv',mime='text/csv',key='cmf_csv650')
+    st.download_button('CMF探索結果CSVを保存（全該当）',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'CMF660_{market}_{day}_{kind}.csv',mime='text/csv',key='cmf_csv650')
     if view.empty:st.info('該当なし。段階や絞り込み条件を変更してください。');return
     keys=[row.銘柄 if kind=='セクターETF' else (row.ETF,row.銘柄) for _,row in view.iterrows()];labels={k:f'{row.銘柄} {row.名称}' for k,(_,row) in zip(keys,view.iterrows())};histories=sh if kind=='セクターETF' else hist
     available=[k for k in keys if k in histories];days=st.selectbox('CMFグラフの表示期間（営業日）',[20,60,120,252],index=1,key='cmf_days650')
@@ -1418,10 +1420,197 @@ def cmf_screen(st,o,r):
         display(st,pd.DataFrame([row]),['CMF品質','価格品質','終値','週抵抗線','週抵抗線まで%','直近20日最小CMF','直近20日上抜け回数','最大1日出来高比率%','出来高比','MFI14','株価5日%'])
         if kind=='個別株':st.plotly_chart(aux_figure(r['info'][chosen][0],r['aux'][chosen],labels[chosen],days),use_container_width=True,key='cmf_detail_graph650')
         else:st.plotly_chart(sector_detail_chart(o['info'][chosen][0],sh[chosen],days,labels[chosen]),use_container_width=True,key='cmf_detail_graph650')
+        info660=r['info'].get(chosen) if kind=='個別株' else o['info'].get(chosen)
+        if info660 is not None:weekly_price_panel(st,o,info660,row,'week660_cmf')
     st.markdown('**相談用コピー（右上のコピーアイコン）**')
     lines=[f'【v{VERSION} CMF自動探索相談】{market}｜{day}｜{kind}｜{scope}｜該当{len(q)}件（上位{min(len(view),20)}件を掲載）','研究用。市場・業種条件・品質を考慮して、CMF転換と第2ステージを比較してください。']
-    for _,row in view.head(20).iterrows():lines.append('｜'.join(str(row.get(k,'')) for k in ['銘柄','名称','CMF段階','ステージ','CMF品質'])+f'｜CMF {num(row.CMF20):+.3f}｜5日差 {num(row.CMF20_5日差):+.3f}｜RS63 {num(row["対市場63日RS%"]):+.2f}%｜OBV20 {num(row["OBV20日変化%"]):+.2f}%｜上抜け {row["最新ゼロ上抜け日"]}｜市場 {row["市場条件"]}｜業種 {row["業種条件"]}')
+    for _,row in view.head(20).iterrows():lines.append('｜'.join(str(row.get(k,'')) for k in ['銘柄','名称','CMF段階','ステージ','CMF品質'])+f'｜CMF {num(row.CMF20):+.3f}｜5日差 {num(row.CMF20_5日差):+.3f}｜RS63 {num(row["対市場63日RS%"]):+.2f}%｜OBV20 {num(row["OBV20日変化%"]):+.2f}%｜CMFゼロ上抜け {row["最新ゼロ上抜け日"]}｜市場 {row["市場条件"]}｜業種 {row["業種条件"]}')
     st.code('\n'.join(lines),language=None)
+
+
+# v6.6.0: Independent weekly price research. Does not change trading masks.
+WEEKLY_RULES = ('確定週のみで30週線・4週変化・直前12週高値を評価。週途中は日足と別表示。'
+    '次の週の抵抗候補は最新12確定週高値。高値・安値の波は左右2確定週より厳密に高い／低い点を採用し、右2週経過後に確定。'
+    '欠損をまたいで波を探索しない（最大104週）。押し目は上向き30週線の±3%に週安値が入り、直近の確認済み高値から下落した場合の参考。'
+    '週終値が30週線以上、前週終値と当週始値より高ければ反発参考。週足突破後4週以内の確定週終値による固定突破価格割れを早期失敗警戒とする。'
+    '4週を過ぎた割れ・週途中の割れは別表示。価格水準は損切り注文や購入指示ではない。閾値の有効性は未検証。')
+
+
+def weekly_pivots(w, limit=104):
+    a=w.tail(limit).copy()
+    good=a[['Open','High','Low','Close']].notna().all(axis=1)&a[['Open','High','Low','Close']].gt(0).all(axis=1)
+    bad=np.flatnonzero(~good.to_numpy()); a=a.iloc[bad[-1]+1:] if len(bad) else a
+    out=[]
+    for i in range(2,len(a)-2):
+        for col,label,cmp in [('High','高値',np.greater),('Low','安値',np.less)]:
+            v=a[col].iloc[i]; neighbors=a[col].iloc[[i-2,i-1,i+1,i+2]].to_numpy()
+            if cmp(v,neighbors).all():out.append({'種類':label,'波の日付':a.index[i],'確認日':a.index[i+2],'価格':float(v)})
+    return pd.DataFrame(out,columns=['種類','波の日付','確認日','価格'])
+
+
+def weekly_price_snapshot(x,w,sh,asof,row):
+    asof=pd.Timestamp(asof).normalize(); x=x.loc[:asof]; w=w.loc[:asof]; sh=sh.reindex(w.index)
+    q={'銘柄':row.get('銘柄',''),'名称':row.get('名称',''),'ETF':row.get('ETF',''),'基準日':str(asof.date()),
+       '日足終値':num(x.Close.iloc[-1]) if len(x) and x.index[-1]==asof else np.nan,
+       '週確定日':str(w.index[-1].date()) if len(w) else '不明','週の状態':'週足不足',
+       'ステージ':row.get('ステージ','不明'),'価格品質区分':row.get('価格品質区分','不明'),
+       '市場条件':row.get('市場条件','不明'),'業種条件':row.get('業種条件','不明'),
+       'CMF20':num(row.get('CMF20')),'OBV20日変化%':num(row.get('OBV20日変化%')),
+       '対市場63日RS%':num(row.get('対市場63日RS%')),'判定状態':'判定保留','注意事項':'週足データ不足'}
+    fields=['確定週終値','30週線','30週線4週変化%','週終値30週線乖離%','確定週の直前12週高値','次週抵抗候補','監視抵抗価格','監視抵抗まで%','直近高値','前回高値','直近安値','前回安値','直前12週安値','固定突破価格','週出来高比','突破時出来高比']
+    q.update({k:np.nan for k in fields}); q.update({k:'不明' for k in ['高値方向','安値方向','直近高値日','直近高値確認日','直近安値日','直近安値確認日','週足押し目','突破履歴日','突破後4週失敗','早期失敗日','固定突破価格維持','週途中抵抗確認','週途中安値警戒','30週線方向','確定週高値突破','次に確認すること']})
+    if not len(w):return q
+    a=sh.iloc[-1]; p=num(w.Close.iloc[-1]); m=num(a.get('MA30')); s=num(a.get('傾き4週')); r=num(a.get('抵抗線')); daily=q['日足終値']; pending=w.index[-1].to_period('W-FRI')!=asof.to_period('W-FRI')
+    tail=w.High.tail(12); next_r=float(tail.max()) if len(tail)==12 and tail.notna().all() else np.nan
+    target=next_r if pending else r
+    q.update({'週の状態':'週途中（未確定）' if pending else '確定済み','確定週終値':p,'30週線':m,'30週線4週変化%':s,
+              '週終値30週線乖離%':(p/m-1)*100 if p>0 and m>0 else np.nan,'確定週の直前12週高値':r,
+              '次週抵抗候補':next_r,'監視抵抗価格':target,'監視抵抗まで%':(target/daily-1)*100 if target>0 and daily>0 else np.nan,
+              '直前12週安値':num(a.get('支持参考')),'週出来高比':num(a.get('週出来高比')),
+              '30週線方向':'上向き' if s>0 else '下向き' if s<0 else '横ばい' if s==0 else '不明'})
+    q['確定週高値突破']=('成立' if p>r else '未成立') if p>0 and r>0 else '不明'
+    piv=weekly_pivots(w); warnings=[]
+    for label in ['高値','安値']:
+        z=piv[piv['種類'].eq(label)]
+        if len(z):
+            b=z.iloc[-1]; q['直近'+label]=b['価格']; q['直近'+label+'日']=str(b['波の日付'].date()); q['直近'+label+'確認日']=str(b['確認日'].date())
+        if len(z)>=2:
+            old=z.iloc[-2]['価格']; q['前回'+label]=old; cur=q['直近'+label]; q[label+'方向']='切り上げ' if cur>old else '切り下げ' if cur<old else '同値'
+    if pending and daily>0 and target>0:q['週途中抵抗確認']='日足終値が上回る（週末待ち）' if daily>target else '日足終値は未突破（週末待ち）'
+    if pending and daily>0 and q['直近安値']>0:q['週途中安値警戒']='日足終値で割れ・週末待ち' if daily<q['直近安値'] else '日足終値は維持'
+    if p>0 and m>0 and np.isfinite(s):
+        if p<m:warnings.append('確定週終値が30週線を下回る')
+        if s<=0:warnings.append('30週線が上向きではない')
+    if q['高値方向']=='切り下げ':warnings.append('確認済み高値が切り下がる')
+    if q['安値方向']=='切り下げ':warnings.append('確認済み安値が切り下がる')
+    if p>0 and q['直近安値']>0 and p<q['直近安値']:warnings.append('確定週終値が直近確認済み安値を割る')
+    if pending and daily>0 and m>0 and daily<m:warnings.append('週途中の日足終値が30週線を下回る（暫定）')
+    if q['週途中安値警戒']=='日足終値で割れ・週末待ち':warnings.append('週途中の日足終値が確認済み安値を割る（暫定）')
+    # Last actual stage breakout event, even after the original stage becomes inactive.
+    hits=np.flatnonzero(sh['突破イベント'].eq(True).to_numpy()) if '突破イベント' in sh else []
+    if len(hits):
+        i=int(hits[-1]); fixed=num(sh['抵抗線'].iloc[i]); q['固定突破価格']=fixed; q['突破履歴日']=str(w.index[i].date()); q['突破時出来高比']=num(sh['突破出来高比'].iloc[i]); after=w.Close.iloc[i+1:]; early=after.iloc[:4]
+        if fixed>0:
+            fail=early[early.lt(fixed)]
+            if len(fail):q['突破後4週失敗']='警戒あり（履歴）'; q['早期失敗日']=str(fail.index[0].date()); warnings.append('直近の週足突破後4週以内に固定突破価格割れ履歴')
+            elif early.isna().any():q['突破後4週失敗']='不明（欠損）'
+            elif len(early)<4:q['突破後4週失敗']=f'監視中（{len(early)}/4週）'
+            else:q['突破後4週失敗']='4週以内の終値割れなし'
+            if p>0:
+                q['固定突破価格維持']='維持' if p>=fixed else '確定週終値で割れ'
+                if p<fixed:warnings.append('確定週終値が過去の固定突破価格を下回る')
+            if pending and daily>0 and daily<fixed:warnings.append('週途中の日足終値が固定突破価格を下回る（暫定）')
+    else:q['突破後4週失敗']='有効な計算履歴内に突破なし'; q['固定突破価格維持']='対象外'
+    low=num(w.Low.iloc[-1]); op=num(w.Open.iloc[-1]); prev=num(w.Close.iloc[-2]) if len(w)>=2 else np.nan
+    if all(np.isfinite([p,m,s,low,op,prev,q['直近高値']])) and m>0:
+        if s>0 and low<q['直近高値'] and .97*m<=low<=1.03*m:
+            if p>=m and p>prev and p>op:q['週足押し目']='30週線付近・反発参考'
+            elif p>=m:q['週足押し目']='30週線付近・反発待ち'
+            else:q['週足押し目']='30週線付近・終値割れ注意'
+        else:q['週足押し目']='定義上の接触なし'
+    quality=str(q['価格品質区分']); enough=all(np.isfinite([p,m,s,r,daily])) and p>0 and m>0 and r>0 and daily>0 and a.get('区分')!=UNKNOWN
+    if not enough:q['判定状態']='判定保留';warnings.insert(0,'最新日足・確定週足または必要な計算履歴が不足')
+    elif quality in ('判定保留','不明','要確認') or '要確認' in quality:q['判定状態']='品質注意・参考のみ';warnings.insert(0,'既存価格品質の要確認・保留')
+    elif warnings:q['判定状態']='週足警戒・確認'
+    elif a.get('区分')==GROUP2:q['判定状態']='第2ステージの基本形'
+    elif p>m and s>0:q['判定状態']='上昇形・突破確認待ち'
+    else:q['判定状態']='方向確認・監視'
+    q['注意事項']='／'.join(warnings) if warnings else '今回の限定条件で警戒なし（安全を保証しない）'
+    if not enough or q['判定状態']=='品質注意・参考のみ':q['次に確認すること']='まず不足データ・価格品質を確認してください。'
+    elif p<m or s<=0:q['次に確認すること']='30週線を回復し、線が上向きに変化するか確認してください。CMFだけの改善では上昇転換と判断しません。'
+    elif q['固定突破価格維持']=='確定週終値で割れ':q['次に確認すること']='過去の固定突破価格を確定週終値で回復するか確認してください。'
+    elif a.get('区分')==GROUP2:q['次に確認すること']='30週線・確認済み安値・過去の突破価格の維持と、RS・CMFの変化を確認してください。'
+    else:q['次に確認すること']='直前12週高値を確定週終値で上回るか確認してください。'
+    if pending:q['次に確認すること']+=' 今週の確定はまだです。'
+    if q['市場条件']=='未成立' or q['業種条件']=='未成立':q['次に確認すること']+=' 市場・業種の未成立条件も確認してください。'
+    return q
+
+
+def weekly_price_figure(w,sh,q,weeks=52):
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    a=w.tail(weeks); s=sh.reindex(a.index); piv=weekly_pivots(w)
+    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.78,.22],vertical_spacing=.06,subplot_titles=['確定週足（赤：陽線、緑：陰線）','週出来高（百万株・口）'])
+    fig.add_trace(go.Candlestick(x=a.index,open=a.Open,high=a.High,low=a.Low,close=a.Close,name='確定週足',increasing_line_color='#c62828',decreasing_line_color='#16835a'),row=1,col=1)
+    fig.add_trace(go.Scatter(x=a.index,y=s.MA30,name='30週線',line=dict(color='#d28a15',width=2),connectgaps=False),row=1,col=1)
+    fig.add_trace(go.Scatter(x=a.index,y=s.抵抗線,name='当週の直前12週高値',line=dict(color='#9849a2',dash='dot'),connectgaps=False),row=1,col=1)
+    for kind,color,marker in [('高値','#c62828','triangle-down'),('安値','#16835a','triangle-up')]:
+        b=piv[piv['種類'].eq(kind)&piv['波の日付'].isin(a.index)]
+        fig.add_trace(go.Scatter(x=b['波の日付'],y=b['価格'],customdata=b['確認日'].dt.strftime('%Y-%m-%d') if len(b) else [],mode='markers',name='確認済み'+kind,marker=dict(color=color,symbol=marker,size=9),hovertemplate='%{x|%Y-%m-%d}<br>価格 %{y:.2f}<br>確認日 %{customdata}<extra></extra>'),row=1,col=1)
+    if len(a):
+        # Reference segments only over final weeks, not historical signals.
+        for k,color in [('監視抵抗価格','#b33c3c'),('直近安値','#16835a'),('固定突破価格','#3979bd')]:
+            v=num(q.get(k))
+            if v>0:fig.add_trace(go.Scatter(x=[a.index[max(0,len(a)-6)],a.index[-1]],y=[v,v],name=k+'（現在参考）',line=dict(color=color,dash='dash',width=1.5)),row=1,col=1)
+    fig.add_trace(go.Bar(x=a.index,y=a.Volume/1e6,name='週出来高',marker_color=np.where(a.Close>=a.Open,'#c62828','#16835a')),row=2,col=1)
+    fig.update_xaxes(rangeslider_visible=False);fig.update_layout(template='plotly_white',height=520,margin=dict(l=10,r=10,t=55,b=100),legend=dict(orientation='h',y=-.15));return fig
+
+
+def weekly_price_copy(q):
+    def fmt(v):return '不明' if pd.isna(v) else f'{v:.3f}' if isinstance(v,(float,np.floating)) else str(v)
+    return f'【v{VERSION} 週足重要価格相談】研究用・売買指示ではない\n'+'\n'.join(f'{k}：{fmt(v)}' for k,v in q.items())+'\nCMF・RS・週足重要価格・市場と業種条件を比較し、注意する価格と次に確認する条件を初心者向けに解説してください。'
+
+
+def weekly_price_panel(st,o,info,row,key):
+    x,w,sh=info; q=weekly_price_snapshot(x,w,sh,o['asof'],row); unit='ドル' if o['market']=='米国株' else '円'
+    def price(k):
+        v=num(q.get(k));return f'{v:,.2f} {unit}' if np.isfinite(v) else '不明'
+    st.markdown('**週足の重要価格｜初心者向け**')
+    st.caption(f'日足基準日：{q["基準日"]}／最後の確定週：{q["週確定日"]}／{q["週の状態"]}。価格は既存の調整済み系列。')
+    if q['判定状態']=='第2ステージの基本形':st.success(q['判定状態']+'（購入条件ではありません）')
+    else:st.warning(q['判定状態'])
+    c=st.columns(2);c[0].metric('最新確定日足終値',price('日足終値'));c[1].metric('確定週終値',price('確定週終値'))
+    c=st.columns(2);c[0].metric('30週線（方向：'+q['30週線方向']+'）',price('30週線'));c[1].metric('監視する抵抗価格',price('監視抵抗価格'))
+    c=st.columns(2);c[0].metric('直近確認済み安値',price('直近安値'));c[1].metric('固定突破価格（過去）',price('固定突破価格'))
+    d=num(q['監視抵抗まで%']); st.write('抵抗価格まで：'+(f'{d:+.2f}%（最新日足基準。負値は上回っている）' if np.isfinite(d) else '不明')+'。'+(' 今週は未確定です。日足が上回っても週足突破ではありません。' if q['週の状態'].startswith('週途中') else ' 確定週での判定を確認してください。'))
+    st.write(f'確定週の直前12週高値：{price("確定週の直前12週高値")}／確定週の高値突破：{q["確定週高値突破"]}。次週抵抗候補：{price("次週抵抗候補")}。')
+    st.write(f'高値：{q["高値方向"]}／安値：{q["安値方向"]}。押し目：{q["週足押し目"]}。早期突破失敗：{q["突破後4週失敗"]}。')
+    vr=num(q['週出来高比']); st.caption('確定週出来高比：'+(f'{vr:.2f}倍' if np.isfinite(vr) else '不明（短縮週・不足等）')+'。固定突破価格の維持：'+q['固定突破価格維持']+'。')
+    def indicator(k):
+        v=num(q.get(k));return f'{v:+.3f}' if np.isfinite(v) else '不明'
+    st.write(f'CMF20：{indicator("CMF20")}／OBV20変化%：{indicator("OBV20日変化%")}／対市場63日RS%：{indicator("対市場63日RS%")}。')
+    st.write('注意：'+q['注意事項']);st.write('**次に確認すること：** '+q['次に確認すること']);st.caption(f'市場：{q["市場条件"]}／業種：{q["業種条件"]}／品質：{q["価格品質区分"]}。CMFは実資金流入額ではありません。')
+    with st.expander('価格・計算根拠を詳しく確認'):
+        display(st,pd.DataFrame({'項目':list(q),'値':list(q.values())}));st.caption(WEEKLY_RULES)
+    if len(w):
+        weeks=st.selectbox('週足表示期間',[26,52,104],index=1,key=key+'_weeks');st.plotly_chart(weekly_price_figure(w,sh,q,weeks),use_container_width=True,key=key+'_plot')
+        st.caption('▲▼は左右2週を確認してから確定する波。現在参考の水平線は過去の売買シグナルではありません。短縮週の出来高比は不明。')
+    with st.expander('週足重要価格・相談用コピー（右上のコピーアイコン）'):
+        st.code(weekly_price_copy(q),language=None)
+    st.download_button('この銘柄の週足重要価格CSV',pd.DataFrame([q]).to_csv(index=False).encode('utf-8-sig'),file_name=f'weekly660_{q["銘柄"]}_{q["基準日"]}.csv',mime='text/csv',key=key+'_csv')
+
+
+def weekly_price_tables(o,r=None):
+    rows=[]; stocks=[]
+    if r is not None:
+        for _,row in r['tab'].iterrows():
+            k=(row.ETF,row.銘柄)
+            if k in r['info']:stocks.append(weekly_price_snapshot(*r['info'][k],o['asof'],row))
+    for _,row in pd.concat([pd.DataFrame([o['market_row']]),o['sectors']],ignore_index=True).iterrows():
+        t=row.銘柄
+        if t in o['info']:
+            row=row.copy();row['ETF']=t
+            d=volume_diagnostics(o['info'][t][0]);row['CMF20']=d.CMF20.iloc[-1] if len(d) else np.nan;row['OBV20日変化%']=d['OBV20日変化%'].iloc[-1] if len(d) else np.nan
+            rows.append(weekly_price_snapshot(*o['info'][t],o['asof'],row))
+    return pd.DataFrame(rows),pd.DataFrame(stocks)
+
+
+def weekly_price_screen(st,o,r):
+    st.subheader('2-3. 週足の重要価格・早期警戒（初心者向け）')
+    st.caption('銘柄を選ぶだけで、どの価格を超える・割ると注意するかを確認できます。既存売買条件は変更しません。')
+    kind=st.radio('週足確認対象',['個別株','市場・セクターETF'],horizontal=True,key='week660_kind')
+    if kind=='個別株':
+        tab=r['tab']; info=r['info']; keys=[(a,b) for a,b in zip(tab.ETF,tab.銘柄) if (a,b) in info]; labels={(a,b):f'{b} {n} / {a}' for a,b,n in zip(tab.ETF,tab.銘柄,tab.名称)}
+    else:
+        tab=pd.concat([pd.DataFrame([o['market_row']]),o['sectors']],ignore_index=True);info=o['info'];keys=[t for t in tab.銘柄 if t in info];labels=dict(zip(tab.銘柄,tab.名称))
+    keys=sorted(set(keys),key=lambda k: (k[1],k[0]) if isinstance(k,tuple) else (k,''))
+    if not keys:st.info('取得済み銘柄がありません。');return
+    chosen=st.selectbox('銘柄コード・名称を入力して選択',keys,format_func=lambda k:labels[k] if isinstance(k,tuple) else k+' '+str(labels[k]),key='week660_sel_'+kind+'_'+o['market'])
+    if kind=='個別株':row=tab[tab.ETF.eq(chosen[0])&tab.銘柄.eq(chosen[1])].iloc[0]
+    else:
+        row=tab[tab.銘柄.eq(chosen)].iloc[0].copy(); row['ETF']=chosen; d=volume_diagnostics(info[chosen][0]); row['CMF20']=d.CMF20.iloc[-1] if len(d) else np.nan;row['OBV20日変化%']=d['OBV20日変化%'].iloc[-1] if len(d) else np.nan
+    weekly_price_panel(st,o,info[chosen],row,'week660_standalone')
+
 
 
 def daily_screen(st):
@@ -1481,6 +1670,7 @@ def daily_screen(st):
         display(st,tab[tab['価格品質区分'].isin(['要確認','判定保留'])],['銘柄','名称','価格品質区分','価格品質','未解決急変','直近200日不足','直近20日出来高不足'])
     sector_screen(st,o,r)
     cmf_screen(st,o,r)
+    weekly_price_screen(st,o,r)
     st.subheader(f'3. 個別株 上位{rank_count}銘柄')
     st.caption('各セクターの構成候補上位20銘柄を比較し、対市場63日RS（約3か月）順に表示。上位でも下降・過熱の場合があります。判定保留は通常順位から除外します。1セクターだけを選んだ場合は最大20銘柄です。')
     sectors=['全セクター']+r['counts'].ETF.tolist(); labels=r['counts'].set_index('ETF').セクター.to_dict()
@@ -1515,10 +1705,10 @@ def daily_screen(st):
         st.caption('赤＝陽線、緑＝陰線。グラフを切り替えても株価の再取得はしません。初期表示は4銘柄です。ランキング件数・グラフ数・ページは別々に変更できます。')
     with st.expander('取得状況・データ不足・構成銘柄の出典'):
         display(st,r['counts']); display(st,r['failures']); display(st,r['errors']); display(st,o['errors'])
-    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily650_{market}_{day}_top{rank_count}_n{len(q)}.csv',mime='text/csv',key='daily_csv640')
+    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily660_{market}_{day}_top{rank_count}_n{len(q)}.csv',mime='text/csv',key='daily_csv640')
     if st.button('日常確認の相談ZIPを準備（研究なし）',key='daily_prepare640'):
         with st.spinner('ZIPを作成中'):st.session_state.daily_zip640=report(o,r)
-    if 'daily_zip640' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip640,file_name=f'daily650_{market}_{day}.zip',key='daily_download640')
+    if 'daily_zip640' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip640,file_name=f'daily660_{market}_{day}.zip',key='daily_download640')
 
 def app():
     import streamlit as st
