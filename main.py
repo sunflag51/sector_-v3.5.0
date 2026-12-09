@@ -6,7 +6,8 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-VERSION='6.6.0'
+VERSION='6.7.0'
+import compression670 as c670
 US=dict(zip('XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY'.split(),'素材 通信サービス エネルギー 金融 資本財 情報技術 生活必需品 不動産 公益事業 ヘルスケア 一般消費財'.split()))
 JP={f'{1617+i}.T':v for i,v in enumerate(['食品','エネルギー資源','建設・資材','素材・化学','医薬品','自動車・輸送機','鉄鋼・非鉄','機械','電機・精密','情報通信・サービスその他','電力・ガス','運輸・物流','商社・卸売','小売','銀行','金融（除く銀行）','不動産'])}
 COLS=['Open','High','Low','Close','Volume']
@@ -935,6 +936,8 @@ def report(o,r=None,study=None):
         csv('全セクター.csv',o['sectors']); csv('市場取得エラー.csv',o['errors']); csv('市場取得方式.csv',o['log'])
         if r is not None:
             csv('個別全銘柄.csv',r['tab']);
+            if 'bench' in o and o['bench'] in o['info'] and 'ETF' in r['tab']:
+                extra=c670.bundle(o,r); csv('圧縮研究/最新全銘柄.csv',extra['latest']); csv('圧縮研究/過去集計.csv',extra['summary']); csv('圧縮研究/過去明細.csv',extra['events']); csv('圧縮研究/市場日次.csv',extra['breadth'].rename_axis('日付').reset_index()); z.writestr('圧縮研究/判定定義.txt',c670.RULES)
             for t,d in r.get('source_anomalies',{}).items(): csv('品質確認/個別_取得時/'+t+'.csv',d.rename_axis('日付').reset_index())
             for t,d in r.get('source_anomalies',{}).items():
                 x=next((v[0] for k,v in r['info'].items() if k[1]==t),None)
@@ -1015,7 +1018,7 @@ def research_screen(st):
     with st.expander('市場・セクターの実チャート'):
         t=st.selectbox('表示するETF',list(o['info']),format_func=lambda t:t+' '+(US if market=='米国株' else JP).get(t,'市場'))
         charts(st,*o['info'][t],t)
-    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage660_market_{market}_{o["asof"].date()}.zip')
+    st.download_button('市場・全セクター相談ZIP',report(o),file_name=f'stage670_market_{market}_{o["asof"].date()}.zip')
     st.subheader('3. 個別銘柄をまとめて確認')
     eligible=sec.loc[sec.週足区分.isin([GROUP2,GROUP1]),'銘柄'].tolist(); names=sec.set_index('銘柄').名称.to_dict()
     research_all=st.checkbox('全セクター探索：現在の対象外セクターも含める',value=True)
@@ -1069,6 +1072,7 @@ def research_screen(st):
     with st.expander('旧版の厳格な購入候補・監視ランキング（条件は変更なし）'):
         for col,sig in zip(st.columns(3),SIGNALS):col.metric(sig,int(tab.候補.eq(sig).sum()))
         mode=st.radio('旧版の分類',MODES,index=4 if tab.候補.eq('').all() else 0,key='oldmode620'); display(st,rank_rows(tab,mode),STOCK_COLS)
+    c670.screen(st,o,r,'research670_')
     st.subheader('5. 過去研究（条件の有効性を比較）')
     st.caption('現在の構成銘柄による参考研究。上場廃止・過去構成変更・資金配分は未対応。条件を最適化せず、決めた比較を一括実行します。')
     cost=st.number_input('片道取引コスト（bp、10bp＝0.1%）',0,100,10)
@@ -1115,7 +1119,7 @@ def research_screen(st):
         st.warning('研究結果から自動で条件を変更しません。少数例、前後半の違い、銘柄の偏りを確認してください。')
     if 'research_zip' not in st.session_state:
         st.session_state.research_zip=report(o,r,study)
-    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage660_{market}_{o["asof"].date()}.zip')
+    st.download_button('相談ZIPを保存',st.session_state.research_zip,file_name=f'stage670_{market}_{o["asof"].date()}.zip')
 
 # Daily screen: independent state and execution path; does not run the historical study.
 DAILY_LIMIT=20  # acquisition per sector, independent of display count
@@ -1671,6 +1675,7 @@ def daily_screen(st):
     sector_screen(st,o,r)
     cmf_screen(st,o,r)
     weekly_price_screen(st,o,r)
+    c670.screen(st,o,r,"daily670_")
     st.subheader(f'3. 個別株 上位{rank_count}銘柄')
     st.caption('各セクターの構成候補上位20銘柄を比較し、対市場63日RS（約3か月）順に表示。上位でも下降・過熱の場合があります。判定保留は通常順位から除外します。1セクターだけを選んだ場合は最大20銘柄です。')
     sectors=['全セクター']+r['counts'].ETF.tolist(); labels=r['counts'].set_index('ETF').セクター.to_dict()
@@ -1705,10 +1710,10 @@ def daily_screen(st):
         st.caption('赤＝陽線、緑＝陰線。グラフを切り替えても株価の再取得はしません。初期表示は4銘柄です。ランキング件数・グラフ数・ページは別々に変更できます。')
     with st.expander('取得状況・データ不足・構成銘柄の出典'):
         display(st,r['counts']); display(st,r['failures']); display(st,r['errors']); display(st,o['errors'])
-    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily660_{market}_{day}_top{rank_count}_n{len(q)}.csv',mime='text/csv',key='daily_csv640')
+    st.download_button('表示中のランキングCSVを保存',q.to_csv(index=False).encode('utf-8-sig'),file_name=f'daily670_{market}_{day}_top{rank_count}_n{len(q)}.csv',mime='text/csv',key='daily_csv640')
     if st.button('日常確認の相談ZIPを準備（研究なし）',key='daily_prepare640'):
         with st.spinner('ZIPを作成中'):st.session_state.daily_zip640=report(o,r)
-    if 'daily_zip640' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip640,file_name=f'daily660_{market}_{day}.zip',key='daily_download640')
+    if 'daily_zip640' in st.session_state:st.download_button('日常確認の相談ZIPを保存',st.session_state.daily_zip640,file_name=f'daily670_{market}_{day}.zip',key='daily_download640')
 
 def app():
     import streamlit as st
